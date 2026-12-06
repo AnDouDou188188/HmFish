@@ -142,7 +142,6 @@ export struct TopHudView {
         Row({ space: 5 }) {
           // ★ HUD 徽标（模型名前）：点击折叠/展开整个 HUD；折叠时只留第一行
           Row({ space: 3 }) {
-            Text('HUD').fontSize(9).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
             Text(this.collapsed ? '▸' : '▾')
               .fontSize(10).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
           }
@@ -165,11 +164,8 @@ export struct TopHudView {
             .border({ width: 1, color: this.langLabel === '中' ? 'rgba(255,149,0,0.9)' : 'rgba(0,229,255,0.8)' })
             .onClick(() => { this.onLangToggle?.(); })
 
-          // ★ HUD 透明度挪到第一排：带"hud透明"文字，拖动实时生效
-          //   "hud透明"字+滑条+% 常显（加深色底保证透明态可读），其余文字随透明度消失
-          Text($r('app.string.h_hud_alpha')).fontSize(9).fontColor('#FFFFFF')
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-            .borderRadius(7).backgroundColor('rgba(0,0,0,0.5)')
+          // ★ HUD 透明度滑条（第一排）：无文字标签，仅滑条+%读数，节省空间；
+          //   拖动实时生效，% 值常显
           Slider({ value: this.localOpacity, min: 0.0, max: 0.95, step: 0.05 })
             .width(46)
             .trackThickness(2)
@@ -184,7 +180,7 @@ export struct TopHudView {
           Text(`${Math.round(this.localOpacity * 100)}%`)
             .fontSize(9).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
             .width(30).textAlign(TextAlign.End)
-          Text($r('app.string.h_conf', Math.round(this.confThresh * 100)))
+          Text($r('app.string.h_conf', `${Math.round(this.confThresh * 100)}%`))
             .fontSize(10).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
             .opacity(this.hudOpacity)
           // ★ 剩余电池电量（置信度旁）：充电中 ⚡；低电量(≤20%)红色提醒
@@ -306,7 +302,7 @@ export struct TopHudView {
               .backgroundColor(this.motionLevel >= this.motionSens ? '#FF3B30' : '#34C759')
             Text($r('app.string.h_motion')).fontSize(10).fontColor('#FFF')
             // ★ 灵敏度跟在"运动"后面：方便查看当前触发阈值（不用进设置页）
-            Text($r('app.string.h_sens', Math.round(this.motionSens * 100)))
+            Text($r('app.string.h_sens', `${Math.round(this.motionSens * 100)}%`))
               .fontSize(9).fontColor('rgba(255,255,255,0.65)')
             Blank()
             Text(`${Math.round(this.motionLevel * 100)}%`)
@@ -354,7 +350,6 @@ export struct TopHudView {
       //   不覆盖系统信号/电量等信息栏
       .width('100%')
       .padding({ left: 10, right: 10, top: 2, bottom: 8 })
-      .backgroundColor(`rgba(17, 21, 25, ${this.hudOpacity})`)
       .position({ x: 0, y: this.hudTopOffset })
 
     }

@@ -1500,7 +1500,7 @@ struct Index {
       const pct = Math.round(this.motionLevel * 100);
       const sec = Math.round(this.recordDurationMs / 1000);
       // ★ reason=界面语言（toast）；announce=中文触发摘要
-      this.startAutoRecord(this.tr($r('app.string.i_motion_fmt'), pct),
+      this.startAutoRecord(this.tr($r('app.string.i_motion_fmt'), `${pct}%`),
         `运动检测${pct}%，开始自动录像${sec}秒`);
     }
   }
