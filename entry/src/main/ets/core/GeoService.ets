@@ -6,7 +6,8 @@
 //   城市级地名对偏移不敏感，直接传坐标即可
 import { geoLocationManager } from '@kit.LocationKit';
 import { http } from '@kit.NetworkKit';
-import { abilityAccessCtrl, common } from '@kit.AbilityKit';
+import { common } from '@kit.AbilityKit';
+import { PermissionUtil } from '../common/PermissionUtil';
 
 // ══════════════════ 地图 API Key 调参区（自行补充） ══════════════════
 // 高德开放平台 Web服务 Key（控制台创建"Web服务"类型）：https://console.amap.com
@@ -45,26 +46,35 @@ export class GeoService {
   private static cachedPlace: GeoPlace | null = null;
   private static cachedMs: number = 0;
   private static permGranted: boolean = false;
-  private static permRequested: boolean = false;
   private static failReason: string = '';
 
   // ★ 权限：LOCATION（精确）+ APPROXIMATELY_LOCATION（模糊）必须成对申请
-  //   （系统强制约束，缺任一个都无法定位）
+  //   （系统强制约束，缺任一个都无法定位）。
+  //   v3.0.1：本方法只在用户主动开启位置水印时被调用（用户触发点，AGC 7.17）
   static async ensurePermission(ctx: common.UIAbilityContext): Promise<boolean> {
-    try {
-      const atManager = abilityAccessCtrl.createAtManager();
-      const result = await atManager.requestPermissionsFromUser(ctx,
-        ['ohos.permission.LOCATION', 'ohos.permission.APPROXIMATELY_LOCATION']);
-      let allGranted = true;
-      for (let i = 0; i < result.authResults.length; i++) {
-        if (result.authResults[i] !== 0) allGranted = false;
-      }
-      GeoService.permRequested = true;
-      return allGranted;
-    } catch (e) {
-      console.error(`[GeoService] requestPermission fail: ${JSON.stringify(e)}`);
-      return false;
+    const res = await PermissionUtil.request(ctx,
+      ['ohos.permission.LOCATION', 'ohos.permission.APPROXIMATELY_LOCATION']);
+    return res.length === 2 && res[0] && res[1];
+  }
+
+  // ★ 静默检查定位权限（不弹窗）：已授权则同步内部标记。供启动等自动路径调用
+  static async checkPermission(): Promise<boolean> {
+    const precise = await PermissionUtil.checkGranted('ohos.permission.LOCATION');
+    const fuzzy = await PermissionUtil.checkGranted('ohos.permission.APPROXIMATELY_LOCATION');
+    const ok = precise && fuzzy;
+    if (ok) {
+      GeoService.permGranted = true;
     }
+    return ok;
+  }
+
+  // ★ 用户主动开启位置水印时申请定位权限（弹系统授权框的用户触发点）
+  static async requestPermission(ctx: common.UIAbilityContext): Promise<boolean> {
+    const granted = await GeoService.ensurePermission(ctx);
+    if (granted) {
+      GeoService.permGranted = true;
+    }
+    return granted;
   }
 
   // ★ 主入口：当前位置 → 地名+经纬度。定位成功即返回（逆地理失败 name 为空，
@@ -86,18 +96,10 @@ export class GeoService {
       return null;
     }
     if (!GeoService.permGranted) {
-      if (GeoService.permRequested) {
-        // 之前申请被拒过：不反复弹窗打扰，直接按无权限处理
-        GeoService.failReason = 'permission';
-        return null;
-      }
-      const granted = await GeoService.ensurePermission(ctx);
-      GeoService.permRequested = true;
-      if (!granted) {
-        GeoService.failReason = 'permission';
-        return null;
-      }
-      GeoService.permGranted = true;
+      // ★ v3.0.1：定位权限未授权时不再自动弹窗申请（AGC 审核指南 7.17）——
+      //   权限只在用户主动开启位置水印时申请，此处按无权限静默处理
+      GeoService.failReason = 'permission';
+      return null;
     }
     // 取当前位置（低功耗优先，地名场景无需高精度）
     let lat = 0;

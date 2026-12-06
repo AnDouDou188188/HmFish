@@ -1,11 +1,10 @@
-// ★ 应用入口 Ability：启动即申请相机/麦克风权限（探鱼相机两者缺一不可），
-//   创建窗口加载 pages/Index，并设置全屏沉浸布局。
-//   权限在 loadContent 之前串行申请：首页一进来即可直接开相机，
-//   避免 Index 初始化中途再弹权限框打断流程
+// ★ 应用入口 Ability：创建窗口加载 pages/Index，并设置全屏沉浸布局。
+//   v3.0.1 审核合规重构：启动时不再申请任何权限（原"loadContent 前申请
+//   相机/麦克风"是审核驳回问题1/2的根因）——相机/麦克风/定位申请全部
+//   后移到 Index 页面的用户主动触发点（摄像头按钮/权限引导门/位置水印开关）
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
-import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 
 // ★ hilog 日志域与标签（hdc 过滤本应用日志用）
 const DOMAIN = 0x0000;
@@ -21,21 +20,10 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, 'onDestroy');
   }
 
-  // ★ onWindowStageCreate：权限申请 → 加载首页 → 全屏化，顺序不可颠倒
+  // ★ onWindowStageCreate：加载首页 → 全屏化
+  //   ★ 不申请权限：隐私同意前后均由 Index 按用户主动触发时机申请
   async onWindowStageCreate(windowStage: window.WindowStage): Promise<void> {
     hilog.info(DOMAIN, TAG, 'onWindowStageCreate');
-
-    const perms: Permissions[] = [
-      'ohos.permission.CAMERA',
-      'ohos.permission.MICROPHONE'
-    ];
-    try {
-      const atManager = abilityAccessCtrl.createAtManager();
-      const result = await atManager.requestPermissionsFromUser(this.context, perms);
-      hilog.info(DOMAIN, TAG, `permission result: ${JSON.stringify(result.authResults)}`);
-    } catch (e) {
-      hilog.error(DOMAIN, TAG, `request permission failed`);
-    }
 
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {

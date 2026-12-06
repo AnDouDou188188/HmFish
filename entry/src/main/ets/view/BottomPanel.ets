@@ -140,6 +140,8 @@ export struct BottomPanel {
   @Prop autoRecordOn: boolean = false;
   // ★ 位置行（移自顶部 HUD）：地名展示，点击弹复制地址/坐标
   @Prop geoName: string = '';
+  // ★ 位置水印开关（v3.0.1）：关闭时位置行显示"点击开启"引导文案
+  @Prop geoWatermarkOn: boolean = false;
   // ★ 变焦上限按相机支持范围动态设定：手机用 getZoomRatioRange 上限，USB 默认 4x
   @Prop zoomMax: number = 4.0;
   // ★ 摄像头主要参数（预览分辨率）：变焦气泡旁展示
@@ -179,6 +181,13 @@ export struct BottomPanel {
     return this.rotateText;
   }
 
+  // ★ 位置行文案（v3.0.1）：水印关 → 引导开启；开且无地名 → 定位中；有地名 → 地名
+  private geoRowText(): string {
+    if (!this.geoWatermarkOn) return this.tr($r('app.string.i_geo_wm_off_row'));
+    if (this.geoName.length > 0) return this.geoName;
+    return this.tr($r('app.string.i_geo_locating'));
+  }
+
   // ★ SideBtn：36×36 侧栏小按钮（图标+文字，深色底白边小方块），
   //   当前布局未使用，保留为扩展入口
   @Builder
@@ -197,35 +206,29 @@ export struct BottomPanel {
 
   build() {
     Column() {
-      // ★ 位置行（移自顶部 HUD）：地名 + 复制胶囊，置于变焦气泡行上一行
-      if (this.geoName.length > 0) {
-        Row({ space: 5 }) {
-          if (this.geoName.length > 0) {
-            Text('📍').fontSize(12)
-          }
-          if (this.geoName.length > 0) {
-            Text(this.geoName)
-              .fontSize(12).fontColor('#D8DCE2')
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-          } else {
-            Blank()
-          }
-          if (this.geoName.length > 0) {
-            Text($r('app.string.c_copy'))
-              .fontSize(11).fontColor('#00E5FF').fontWeight(FontWeight.Bold)
-              .padding({ left: 12, right: 12, top: 4, bottom: 4 })
-              .borderRadius(12)
-              .backgroundColor('rgba(0,229,255,0.18)')
-              .border({ width: 1, color: '#00E5FF' })
-          }
+      // ★ 位置行（移自顶部 HUD）：水印关 → 引导开启；开且未取到 → 定位中；
+      //   取到地名 → 📍 + 地名 + 复制胶囊；点击弹位置弹窗
+      Row({ space: 5 }) {
+        Text('📍').fontSize(12)
+        Text(this.geoRowText())
+          .fontSize(12)
+          .fontColor(this.geoWatermarkOn ? '#D8DCE2' : '#8E97A3')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        if (this.geoWatermarkOn && this.geoName.length > 0) {
+          Text($r('app.string.c_copy'))
+            .fontSize(11).fontColor('#00E5FF').fontWeight(FontWeight.Bold)
+            .padding({ left: 12, right: 12, top: 4, bottom: 4 })
+            .borderRadius(12)
+            .backgroundColor('rgba(0,229,255,0.18)')
+            .border({ width: 1, color: '#00E5FF' })
         }
-        .width('90%')
-        .padding({ top: 3, bottom: 3 })
-        .margin({ top: ROW_GAP_GEO })
-        .onClick(() => this.onShowGeoPopup?.())
       }
+      .width('90%')
+      .padding({ top: 3, bottom: 3 })
+      .margin({ top: ROW_GAP_GEO })
+      .onClick(() => this.onShowGeoPopup?.())
 
       // ★ 变焦当前倍数 + 摄像头主要参数：变焦条上方居中展示（>1x 青色高亮）
       Row({ space: 8 }) {

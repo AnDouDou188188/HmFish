@@ -1,6 +1,6 @@
 # HmFish — 鸿蒙智能探鱼相机 / Smart Fishing Camera for HarmonyOS
 
-![Version](https://img.shields.io/badge/version-3.0-blue) ![Platform](https://img.shields.io/badge/platform-HarmonyOS%20NEXT-green) ![Offline](https://img.shields.io/badge/inference-100%25%20on--device-orange)
+![Version](https://img.shields.io/badge/version-3.0.1-blue) ![Platform](https://img.shields.io/badge/platform-HarmonyOS%20NEXT-green) ![Offline](https://img.shields.io/badge/inference-100%25%20on--device-orange)
 
 > **v3.0 USB 水下探鱼摄像头为核心 + 商店合规重构 / USB underwater camera first & store-compliance rework**：核心定位全面强化——**UVC USB 外接探鱼摄像头即插即用**（usbManager 授权 + usbfs fd 注入内嵌 libuvc 直开摄像头，绕过系统相机服务对部分 UVC 设备的兼容性问题）：插入自动授权连接并切换画面，冷启动/回前台检测到摄像头在位同样自动切换，拔出自动回退手机后置；5s/10s 帧看门狗（无帧提示→断开回退）与 UVC 诊断日志落盘 · **自训练 21 种淡水鱼模型 + YOLO 80 类通用模型**（水鸟、船只、风筝等水面目标在探鱼语境下同样计入识别与计数，视为鱼群活动信号）· 识别到目标**自动告警录像**（提示音 + 录像自动存相册）· **首启动合规重构**：先弹《隐私政策》同意弹窗，点击同意后才首次申请相机/麦克风权限（位置权限首次定位时才申请），不同意则退出应用，未同意前不启动任何敏感能力 · 全界面中英双语 · 新增相册按钮 + 录像缩略图（PhotoViewPicker 免权限方案，录像结束 AVImageGenerator 自动抽帧更新缩略图）· **移除语音（播报/命令/唤醒词）、人脸识别、OCR/表格识别等非核心功能**（模型与资源瘦身约 300MB，聚焦探鱼核心，且不涉及任何生物识别敏感能力）· 修复插入 USB 摄像头后重启应用的 native 闪退（libuvc 停流竞态 UAF，SIGSEGV，三处修复 + 真机反复重启验证）
 >
@@ -229,7 +229,8 @@ entry/src/main/
 | ohos.permission.KEEP_BACKGROUND_RUNNING | 录像、画中画后台识别的后台长时任务 / Continuous task for background recording and PiP detection |
 | ohos.permission.INTERNET | 检查/下载 GitHub 应用更新 / Checking & downloading app updates from GitHub |
 
-> 首次启动先弹《隐私政策》同意弹窗，用户同意后才申请相机/麦克风权限（位置权限在首次定位时才申请）；不同意则退出应用，同意前不启动任何敏感能力。/ On first launch a privacy-policy consent dialog appears before anything else; camera/microphone permissions are only requested after the user agrees (location only at first fix), and declining exits the app — no sensitive capability starts before consent.
+> 首次启动先弹《隐私政策》同意弹窗，同意前不申请任何权限、不启动任何敏感能力，不同意则退出应用。v3.0.1 起，所有敏感权限均改为**用户主动触发功能时才申请**（审核指南 7.5/7.17）：相机/麦克风在用户点击摄像头按钮或引导门"开启摄像头"时申请；定位在用户开启"位置水印"开关时申请，被拒后可再次开启重新申请；USB/UVC 外接探鱼摄像头走 USB 授权，无需相机权限，即插即用。
+> / On first launch a privacy-policy consent dialog appears before anything else; no permission is requested and no sensitive capability starts before consent, and declining exits the app. Since v3.0.1 every sensitive permission is requested **only when the user actively triggers the feature** (guide 7.5/7.17): camera/microphone are requested when the user taps the camera button or the "Enable Camera" gate; location is requested when the user turns on the "Location Watermark" switch (re-requestable after denial). USB/UVC fish-finder cameras use USB authorization and need no camera permission — plug and play.
 
 ---
 

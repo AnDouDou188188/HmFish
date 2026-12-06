@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.fish.ayf",
     "vendor": "ayf",
-    "versionCode": 3000000,
-    "versionName": "3.0",
+    "versionCode": 3000100,
+    "versionName": "3.0.1",
     "buildVersion": "1",
     "icon": "$media:layered_image",
     "label": "$string:app_name"

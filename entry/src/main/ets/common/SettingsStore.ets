@@ -76,6 +76,10 @@ export interface AppSettings {
   appLang: string;
   // ★ 隐私政策同意标记：未同意前不申请任何权限（AGC 审核硬性要求）
   privacyAgreed: boolean;
+  // ★ 位置水印功能开关（v3.0.1 起改为用户主动开启，默认关；开启时才申请定位权限）
+  geoWatermarkOn: boolean;
+  // ★ v3.0.1 一次性迁移标记：位置水印由"启动即取"改为用户开关
+  geoMigrated: boolean;
 }
 
 // ★ preferences 文件名：带版本号——跨大版本结构不兼容时换文件名即可整体重置
@@ -142,7 +146,9 @@ export class SettingsStore {
       updateSnoozeUntil: 0,
       updateLastCheck: 0,
       appLang: '',
-      privacyAgreed: false
+      privacyAgreed: false,
+      geoWatermarkOn: false,
+      geoMigrated: false
     };
     if (!SettingsStore.pref) return r;
     const p = SettingsStore.pref;
@@ -215,6 +221,9 @@ export class SettingsStore {
     r.appLang = await p.get('appLang', '') as string;
     // ★ 隐私同意门：未同意（默认 false）→ Index 只弹隐私弹窗，不申请任何权限
     r.privacyAgreed = await p.get('privacyAgreed', false) as boolean;
+    // ★ 位置水印开关 + v3.0.1 一次性迁移标记
+    r.geoWatermarkOn = await p.get('geoWatermarkOn', false) as boolean;
+    r.geoMigrated = await p.get('geoMigrated', false) as boolean;
     if (!r.usbEnhanceV3) {
       if (r.usbEnhanceMode >= 2 && r.usbEnhanceMode <= 5) {
         r.usbEnhanceMode = 2;
@@ -281,6 +290,8 @@ export class SettingsStore {
     if (s.updateLastCheck !== undefined) await p.put('updateLastCheck', s.updateLastCheck);
     if (s.appLang !== undefined) await p.put('appLang', s.appLang);
     if (s.privacyAgreed !== undefined) await p.put('privacyAgreed', s.privacyAgreed);
+    if (s.geoWatermarkOn !== undefined) await p.put('geoWatermarkOn', s.geoWatermarkOn);
+    if (s.geoMigrated !== undefined) await p.put('geoMigrated', s.geoMigrated);
     if (s.enabledLabels !== undefined) await p.put('enabledLabels', s.enabledLabels.join(','));
     if (s.alertLabels !== undefined) await p.put('alertLabels', s.alertLabels.join(','));
     await p.flush();

@@ -1,11 +1,14 @@
-// ★ 相机状态监听 + 权限申请（USB/UVC 发现双通道之"相机服务"通道）：
+// ★ 相机状态监听 + 权限静默检查（USB/UVC 发现双通道之"相机服务"通道）：
 //   CameraManager 的 cameraStatus 回调判定 USB 相机插拔
 //   （APPEAR/DISAPPEAR/AVAILABLE）。USB 摄像头被系统相机服务枚举到时
 //   走本文件的 CameraDevice 直连；否则回退 UsbDeviceScanner 的
-//   libuvc（USB 总线）通道。相机/麦克风权限在 init 时一次性申请
+//   libuvc（USB 总线）通道。v3.0.1 起 init 只静默检查相机/麦克风授权状态
+//   （不弹系统授权框，AGC 审核指南 7.17），申请动作全部由 Index 的
+//   用户触发点（摄像头按钮/权限引导门）完成
 import { camera } from '@kit.CameraKit';
-import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
+import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { PermissionUtil } from '../common/PermissionUtil';
 
 // ★ 当前画面来源：内置摄像头 or USB 外接（Index 据此走不同渲染/控制逻辑）
 export type CameraSource = 'BUILT_IN' | 'USB';
@@ -39,32 +42,23 @@ export class UsbCameraState {
     if (this.onUsbStatusChange) this.onUsbStatusChange(ev);
   };
 
-  // ★ init：先拿权限（被拒则整体失败，上层提示去设置开权限），再挂状态监听
+  // ★ init：先静默检查相机权限（未授权则整体失败，上层显示权限引导门，
+  //   由用户主动点击后再发起申请），再挂状态监听
   async init(context: common.UIAbilityContext): Promise<boolean> {
-    const granted = await this.requestPermissions(context);
+    const granted = await this.checkPermissionsSilent();
     if (!granted) return false;
     this.cameraManager = camera.getCameraManager(context);
     this.cameraManager.on('cameraStatus', this.statusCallback);
     return true;
   }
 
-  private async requestPermissions(context: common.UIAbilityContext): Promise<boolean> {
-    const at = abilityAccessCtrl.createAtManager();
-    const perms: Permissions[] = [
-      'ohos.permission.CAMERA',
-      'ohos.permission.MICROPHONE'
-    ];
-    try {
-      const res = await at.requestPermissionsFromUser(context, perms);
-      const cameraGranted = res.authResults.length > 0 && res.authResults[0] === 0;
-      this.micGranted = res.authResults.length > 1 && res.authResults[1] === 0;
-      console.info(`[UsbCameraState] camera=${cameraGranted}, mic=${this.micGranted}`);
-      return cameraGranted;
-    } catch (e) {
-      const err = e as BusinessError;
-      console.error(`[UsbCameraState] requestPermission failed: ${err.message}`);
-      return false;
-    }
+  // ★ 静默查询相机/麦克风授权状态：绝不弹系统授权框（v3.0.1，AGC 7.17）。
+  //   查询失败一律按未授权处理，调用方走安全分支
+  private async checkPermissionsSilent(): Promise<boolean> {
+    const cameraOk = await PermissionUtil.checkGranted('ohos.permission.CAMERA');
+    this.micGranted = await PermissionUtil.checkGranted('ohos.permission.MICROPHONE');
+    console.info(`[UsbCameraState] camera=${cameraOk}, mic=${this.micGranted}`);
+    return cameraOk;
   }
 
   isMicGranted(): boolean { return this.micGranted; }

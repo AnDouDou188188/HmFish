@@ -29,7 +29,8 @@
 // ║                                                                              ║
 // ║ 【生命周期骨架】                                                             ║
 // ║   aboutToAppear：隐私同意门（未同意不申请权限）→ continueAfterConsent：       ║
-// ║                  权限申请→设置恢复→模型加载→回调注册→各功能恢复               ║
+// ║                  设置恢复→模型加载→回调注册→各功能恢复（v3.0.1 起          ║
+// ║                  权限不在启动时申请，全部后移到用户主动触发点）              ║
 // ║   XComponent.onLoad → startOrRestoreCamera → startCamera/USB 重连            ║
 // ║   onPageHide：停管线/停 USB 取流/带超时释放相机（息屏不占带宽）               ║
 // ║   onPageShow：按退出前摄像头恢复（USB 优先重连，拔出则回退后置）              ║
@@ -38,6 +39,7 @@
 import { CameraService } from '../camera/CameraService';
 import { CameraSource, CameraStatusEvent } from '../camera/UsbCameraState';
 import { SettingsStore } from '../common/SettingsStore';
+import { PermissionUtil } from '../common/PermissionUtil';
 import { ModelManager } from '../common/ModelManager';
 import { AlertService } from '../common/AlertService';
 import { UsbDeviceScanner, UsbCamInfo, UsbPipeHandle } from '../common/UsbDeviceScanner';
@@ -62,7 +64,7 @@ import { VisionController } from '../core/VisionController';
 import { MediaController } from '../core/MediaController';
 import { Det, Merged } from '../common/Types';
 import { POWER_PRESETS } from '../common/PowerPresets';
-import { common, abilityAccessCtrl, Permissions, bundleManager, wantAgent, Want } from '@kit.AbilityKit';
+import { common, bundleManager, wantAgent, Want } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { promptAction, display, window, curves } from '@kit.ArkUI';
 import entry from 'libentry.so';
@@ -200,6 +202,15 @@ struct Index {
     this.refreshGeoPlace();
   }
 
+  // ★ 停止位置循环：清定时器 + 复位忙标志（水印文字清空由调用方负责）
+  private stopGeoLoop(): void {
+    if (this.geoTimer !== -1) {
+      clearTimeout(this.geoTimer);
+      this.geoTimer = -1;
+    }
+    this.geoBusy = false;
+  }
+
   private scheduleGeoNext(delayMs: number): void {
     if (this.geoTimer !== -1) clearTimeout(this.geoTimer);
     this.geoTimer = setTimeout((): void => {
@@ -241,6 +252,33 @@ struct Index {
       // ★ 首次成功后 180s 降频刷新；未成功前 60s 重试
       this.scheduleGeoNext(this.geoSucceeded ? 180000 : 60000);
     }
+  }
+
+  // ★ 位置水印开关（位置弹窗 Toggle）：开启 = 用户触发点——此处才申请定位权限
+  //   （弹系统授权框；拒绝则提示，再次开启继续申请）；关闭 = 停止定位并清空水印
+  private async toggleGeoWatermark(on: boolean): Promise<void> {
+    if (on === this.geoWatermarkOn) return;
+    if (!on) {
+      this.geoWatermarkOn = false;
+      this.stopGeoLoop();
+      this.geoPlaceName = '';
+      try { entry.setLocationText(''); } catch (_) {}
+      this.persistSettings();
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const granted = await GeoService.requestPermission(ctx);
+    if (!granted) {
+      // 拒绝：开关保持关 + toast 提醒（再点再申请，继续提醒，绝不崩溃）
+      this.showToast(this.tr($r('app.string.i_loc_perm')));
+      this.persistSettings();
+      return;
+    }
+    this.geoWatermarkOn = true;
+    this.geoFailToasted = false;
+    this.geoSucceeded = false;
+    this.startGeoLoop();
+    this.persistSettings();
   }
 
   // ★ 复制地址/坐标到剪贴板（位置弹窗按钮）
@@ -327,6 +365,10 @@ struct Index {
   @State geoPlaceName: string = '';
   @State geoLat: number = 0;
   @State geoLon: number = 0;
+  // ★ 位置水印功能开关（v3.0.1：改为用户主动开启；开启时才申请定位权限，AGC 7.17）
+  @State geoWatermarkOn: boolean = false;
+  // ★ 相机权限引导门：使用内置相机而相机权限未授权时显示（用户点击才弹授权框）
+  @State camPermGateVisible: boolean = false;
 
   @State albumThumb: image.PixelMap | undefined = undefined;
   @State autoRecordOn: boolean = false;
@@ -505,7 +547,8 @@ struct Index {
         aiColorRestore: this.aiColorRestore,
         pipEnabled: this.pipEnabled,
         updateAutoCheck: this.updateAutoCheck,
-        appLang: this.appLangExplicit
+        appLang: this.appLangExplicit,
+        geoWatermarkOn: this.geoWatermarkOn
       });
     }, 150);
   }
@@ -608,24 +651,13 @@ struct Index {
     } catch (_) {}
   }
 
-  // ★ 同意后初始化：权限申请 → 设置恢复(含 YOLO 全套) → 模型加载 →
-  //   native 开关同步 → 回调注册 → USB 插拔监听 → 位置循环
+  // ★ 同意后初始化：设置恢复(含 YOLO 全套) → 模型加载 →
+  //   native 开关同步 → 回调注册 → USB 插拔监听 → 位置水印（用户开关）
+  //   ★ v3.0.1：不在启动时申请任何权限（AGC 审核指南 7.17）——
+  //     相机/麦克风在用户点摄像头按钮/引导门时申请，定位在开启位置水印时申请
   private async continueAfterConsent(): Promise<void> {
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      // ★ 动态权限申请（同意隐私政策后才首次发起）
-      const atManager = abilityAccessCtrl.createAtManager();
-      const permissions: Array<Permissions> = ['ohos.permission.CAMERA', 'ohos.permission.MICROPHONE'];
-      try {
-        const result = await atManager.requestPermissionsFromUser(ctx, permissions);
-        if (result.authResults[0] !== 0 || result.authResults[1] !== 0) {
-          promptAction.showToast({ message: this.tr($r('app.string.i_perm_cam_mic')) });
-          this.loading = false;
-          return;
-        }
-      } catch (err) {
-        console.error('请求权限失败', err);
-      }
 
       try { entry.stopPipeline(); } catch (_) {}
 
@@ -824,8 +856,22 @@ struct Index {
 
       this.refreshAlbumThumb();
 
-      // ★ 位置水印循环：当前地名解析（系统逆地理免费优先，高德/百度 Key 在 GeoService 顶部补充）
-      this.startGeoLoop();
+      // ★ 位置水印（v3.0.1 重构）：改为用户开关（位置弹窗内切换），默认关；
+      //   一次性迁移 geoMigrated：老版本已授权定位的用户默认开启保持原功能，
+      //   其余默认关闭——不再启动即自动弹定位授权框
+      //   （AGC 审核问题1/2 根因修复：定位权限只在用户开启功能时申请）
+      if (!s.geoMigrated) {
+        const locOk = await GeoService.checkPermission();
+        this.geoWatermarkOn = locOk;
+        await SettingsStore.save({ geoWatermarkOn: locOk, geoMigrated: true });
+      } else {
+        this.geoWatermarkOn = s.geoWatermarkOn;
+      }
+      if (this.geoWatermarkOn) {
+        // 已开启：静默同步授权状态（不弹窗）；权限被收回则取数失败 toast 提醒一次
+        await GeoService.checkPermission();
+        this.startGeoLoop();
+      }
 
       // ★ 首次同意时预览 XComponent 已 onLoad 过（当时被同意门拦截）：
       //   此处手动启动相机链路；已同意的冷启动仍由 onLoad 正常触发
@@ -874,6 +920,8 @@ struct Index {
     if (!this.pageHidden) return;
     this.pageHidden = false;
     this.disarmPipWatchdog();
+    // ★ 回前台：清相机权限缓存（用户可能刚在系统设置里改过授权）
+    this.camPermCacheOk = null;
     // ★ 回前台释放画中画保活长时任务（两条恢复路径共用）
     this.stopPipKeepAliveTask();
     this.maybeCheckUpdate(false);
@@ -1885,7 +1933,92 @@ struct Index {
   // ═══════════════ 手机摄像头生命周期（启动/切换/恢复/释放）═══════════════
   // startCamera：首次启动；selectCamera：用户切换（含 USB 列表/授权流）；
   // restoreCamera：异常后无条件重建；releaseCameraSafe：3s 超时兜底释放
+  // ───────── 相机权限（v3.0.1，AGC 审核指南 7.17）─────────
+  // 相机权限缓存（1s TTL）：并发启动路径（onLoad + continueAfterConsent）
+  // 复用同一次静默查询结果，防止检查窗口内双重进入
+  private camPermCacheOk: boolean | null = null;
+  private camPermCacheMs: number = 0;
+
+  // ★ 静默检查相机权限：绝不弹系统授权框（自动路径专用）
+  private async ensureCameraPermSilent(): Promise<boolean> {
+    const now = Date.now();
+    if (this.camPermCacheOk !== null && now - this.camPermCacheMs < 1000) {
+      return this.camPermCacheOk;
+    }
+    let ok = false;
+    try {
+      ok = await PermissionUtil.checkGranted('ohos.permission.CAMERA');
+    } catch (_) {
+      ok = false;
+    }
+    this.camPermCacheOk = ok;
+    this.camPermCacheMs = now;
+    return ok;
+  }
+
+  // ★ 相机权限引导门：未授权时不弹框，显示引导卡片等用户主动点击"开启摄像头"
+  private showCamPermGate(): void {
+    this.camPermGateVisible = true;
+    this.loading = false;
+  }
+
+  // ★ 用户触发点申请相机+麦克风（HUD 摄像头按钮 / 引导门按钮）：
+  //   弹系统授权框；被拒 toast 提示后可再点（继续提醒）；任何异常按被拒处理
+  private async requestCameraPermFromUser(): Promise<boolean> {
+    if (await this.ensureCameraPermSilent()) return true;
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const res = await PermissionUtil.request(ctx,
+      ['ohos.permission.CAMERA', 'ohos.permission.MICROPHONE']);
+    if (res.length > 0 && res[0]) {
+      this.camPermCacheOk = true;
+      this.camPermCacheMs = Date.now();
+      return true;
+    }
+    this.showToast(this.tr($r('app.string.i_perm_cam_denied')));
+    return false;
+  }
+
+  // ★ 引导门"开启摄像头"：用户主动授权后立即启动预览链路
+  private async onGateEnableCamera(): Promise<void> {
+    const ok = await this.requestCameraPermFromUser();
+    if (!ok) return;
+    this.camPermGateVisible = false;
+    try {
+      const rawId = this.rawCtrl.getXComponentSurfaceId();
+      const previewId = this.xcController.getXComponentSurfaceId();
+      if (rawId && previewId) {
+        this.startOrRestoreCamera(rawId, previewId);
+        this.setupPip();
+      }
+    } catch (_) {}
+  }
+
+  // ★ 引导门"去设置"：跳转系统设置的本应用详情页（用户手动开权限；
+  //   回前台后 onPageShow 会清权限缓存并按新状态恢复预览）
+  private openPermSettings(): void {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const want: Want = {
+        bundleName: 'com.huawei.hmos.settings',
+        abilityName: 'com.huawei.hmos.settings.MainAbility',
+        uri: 'application_info_entry',
+        parameters: {
+          pushParams: 'com.fish.ayf'
+        }
+      };
+      ctx.startAbility(want).catch((): void => {});
+    } catch (_) {}
+  }
+
   private async startCamera(rawDisplayId: string, previewDisplayId: string): Promise<void> {
+    if (this.switching) return;
+    // ★ 权限门（v3.0.1）：内置相机需相机权限——静默检查不弹框，
+    //   未授权显示引导门等用户主动开启；USB/UVC 外接不走此路径（免相机权限）
+    if (!(await this.ensureCameraPermSilent())) {
+      this.showCamPermGate();
+      return;
+    }
+    this.camPermGateVisible = false;
     if (this.switching) return;
     this.switching = true;
     this.loading = true;
@@ -1965,7 +2098,9 @@ struct Index {
     }
   }
 
-  private async selectCamera(pos: number): Promise<void> {
+  // ★ 用户切换摄像头：fromUser=true（HUD 摄像头按钮）→ 用户触发点主动申请权限；
+  //   fromUser=false（USB 拔出自动回退后置）→ 静默检查，未授权显示引导门不弹框
+  private async selectCamera(pos: number, fromUser: boolean = true): Promise<void> {
     // ★ 切换/加载期间禁止再选其他摄像头：防止状态与实际相机不一致
     if (this.switching || this.loading) return;
     if (pos === this.cameraPosition) return;
@@ -1986,6 +2121,17 @@ struct Index {
         return;
       }
     }
+    // ★ 相机权限门（v3.0.1，AGC 7.17）：用户点击 → 主动申请（拒绝提示后可重点）；
+    //   自动回退 → 静默检查，未授权显示引导门
+    if (fromUser) {
+      if (!(await this.requestCameraPermFromUser())) return;
+    } else {
+      if (!(await this.ensureCameraPermSilent())) {
+        this.showCamPermGate();
+        return;
+      }
+    }
+    this.camPermGateVisible = false;
     const prevPos = this.cameraPosition;
     // ★ 从 USB 相机切走：停掉 UVC 取流与帧看门狗（否则后台持续占 USB 带宽）
     if (prevPos === 2) {
@@ -2048,6 +2194,12 @@ struct Index {
   // ★ 无条件恢复 pos 摄像头（不复用 selectCamera 的 same-position 早退）：
   //   USB 连接失败/切换失败后，管线已停、相机已释放，必须完整重建预览链路
   private async restoreCamera(pos: number): Promise<void> {
+    if (this.switching) return;
+    // ★ 权限门：恢复路径同样静默检查（不弹框），未授权显示引导门
+    if (!(await this.ensureCameraPermSilent())) {
+      this.showCamPermGate();
+      return;
+    }
     if (this.switching) return;
     this.switching = true;
     this.loading = true;
@@ -2128,10 +2280,11 @@ struct Index {
     // ★ USB 拔出后帧永远不会再来，先停看门狗再回退
     this.stopUvcWatchdog();
     // ★ 正在切换/加载时不并发重入；空闲时 USB 拔出才回退后置
+    //   自动回退路径：静默检查权限（fromUser=false），未授权显示引导门不弹框
     if (this.cameraPosition === 2 && !svcHas && cams.length === 0
       && !this.switching && !this.loading) {
       this.showToast(this.tr($r('app.string.i_usb_gone')));
-      this.selectCamera(0);
+      this.selectCamera(0, false);
     }
   }
 
@@ -2867,6 +3020,7 @@ struct Index {
         autoRecordOn: this.autoRecordOn,
         // ★ 位置行（移自顶部 HUD）：置于变焦气泡行上方
         geoName: this.geoPlaceName,
+        geoWatermarkOn: this.geoWatermarkOn,
         onShowGeoPopup: (): void => { this.geoPopupVisible = true; },
         onToggleRecord: (): void => { this.toggleRecord(); },
         // ★ 记录按钮与识别/水深/运动一致：短按=开关自动记录，长按=弹记录设置菜单
@@ -2917,7 +3071,9 @@ struct Index {
       //   此前 previewReady=false 且 loading=false 时（切换/连接刚完成、首帧未到）
       //   只剩纯黑遮罩，看起来像"没用 gif 的黑屏 loading"
       LoadingOverlay({
-        visible: this.loading || (!this.previewReady && !this.pageHidden)
+        // ★ 相机权限引导门显示时不叠 loading 遮罩（门内按钮直接可点）
+        visible: this.loading ||
+          (!this.previewReady && !this.pageHidden && !this.camPermGateVisible)
       })
 
       // ───────── 弹窗层：功能设置与结果展示（互不叠加，各自 visible 独立）─────────
@@ -3058,7 +3214,7 @@ struct Index {
       }
 
 
-      // ★ 位置信息弹窗（点 HUD 位置行弹出：复制地址/坐标）
+      // ★ 位置信息弹窗（点 HUD 位置行弹出：位置水印开关 + 复制地址/坐标）
       if (this.geoPopupVisible) {
         Column() {
           Column() {
@@ -3071,6 +3227,22 @@ struct Index {
                 .fontSize(12).fontColor('#00E5FF')
             }
             .margin({ top: 4 })
+
+            // ★ 位置水印开关（v3.0.1，AGC 7.17）：开启动作即用户触发点，
+            //   此时才申请定位权限；关闭则停止定位并清空画面水印
+            Row({ space: 8 }) {
+              Text($r('app.string.i_geo_wm'))
+                .fontSize(14).fontColor('#EDEFF2').fontWeight(FontWeight.Medium)
+              Blank()
+              Toggle({ type: ToggleType.Switch, isOn: this.geoWatermarkOn })
+                .selectedColor('#00E5FF')
+                .onChange((isOn: boolean): void => {
+                  this.toggleGeoWatermark(isOn);
+                })
+            }
+            .width('100%').margin({ top: 12 })
+            Text($r('app.string.i_geo_wm_hint'))
+              .fontSize(10).fontColor('#8E97A3').margin({ top: 4 })
 
             Row({ space: 10 }) {
               Button($r('app.string.i_copy_addr'))
@@ -3165,6 +3337,42 @@ struct Index {
           onCancelDownload: (): void => { this.cancelUpdateDownload(); },
           onClose: (): void => { this.closeUpdateDialog(); }
         })
+        .transition(this.popupFade)
+      }
+
+      // ★ 相机权限引导门（v3.0.1，AGC 审核指南 7.17）：使用内置相机而相机权限
+      //   未授权时显示本卡片——用户点击"开启摄像头"才弹系统授权框，之前任何
+      //   时刻不申请权限；USB/UVC 外接摄像头即插即用不受此门限制
+      if (this.camPermGateVisible) {
+        Column() {
+          Column() {
+            Text($r('app.string.i_cam_gate_title'))
+              .fontSize(20).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
+            Text($r('app.string.i_cam_gate_body'))
+              .fontSize(14).fontColor('#B8C0CC')
+              .margin({ top: 16 })
+              .lineHeight(22)
+            Row({ space: 12 }) {
+              Button($r('app.string.i_cam_gate_settings'))
+                .fontSize(15).fontColor('#8E97A3').backgroundColor('rgba(255,255,255,0.10)')
+                .borderRadius(22).height(44).layoutWeight(1)
+                .onClick((): void => { this.openPermSettings(); })
+              Button($r('app.string.i_cam_gate_btn'))
+                .fontSize(15).fontColor('#003B44').backgroundColor('#00E5FF')
+                .borderRadius(22).height(44).layoutWeight(1)
+                .onClick((): void => { this.onGateEnableCamera(); })
+            }
+            .width('100%').margin({ top: 24 })
+          }
+          .width('86%')
+          .padding({ left: 22, right: 22, top: 26, bottom: 22 })
+          .backgroundColor('#16191F')
+          .borderRadius(20)
+          .alignItems(HorizontalAlign.Center)
+        }
+        .width('100%').height('100%')
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor('rgba(0,0,0,0.55)')
         .transition(this.popupFade)
       }
 
