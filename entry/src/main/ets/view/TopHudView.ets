@@ -142,6 +142,7 @@ export struct TopHudView {
         Row({ space: 5 }) {
           // ★ HUD 徽标（模型名前）：点击折叠/展开整个 HUD；折叠时只留第一行
           Row({ space: 3 }) {
+            Text('HUD').fontSize(9).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
             Text(this.collapsed ? '▸' : '▾')
               .fontSize(10).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
           }
@@ -164,8 +165,10 @@ export struct TopHudView {
             .border({ width: 1, color: this.langLabel === '中' ? 'rgba(255,149,0,0.9)' : 'rgba(0,229,255,0.8)' })
             .onClick(() => { this.onLangToggle?.(); })
 
-          // ★ HUD 透明度滑条（第一排）：无文字标签，仅滑条+%读数，节省空间；
-          //   拖动实时生效，% 值常显
+          // ★ 透明度滑条（第一排）：标签精简为"透明度"3 字，拖动实时生效，% 值常显
+          Text($r('app.string.h_hud_alpha')).fontSize(9).fontColor('#FFFFFF')
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(7).backgroundColor('rgba(0,0,0,0.5)')
           Slider({ value: this.localOpacity, min: 0.0, max: 0.95, step: 0.05 })
             .width(46)
             .trackThickness(2)

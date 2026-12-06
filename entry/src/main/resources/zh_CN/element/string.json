@@ -27,7 +27,7 @@
     { "name": "p_custom", "value": "自定义" },
     { "name": "p_switched_to", "value": "已切换到%s模式" },
     { "name": "h_rec_banner", "value": "正在录像 %s" },
-    { "name": "h_hud_alpha", "value": "hud透明" },
+    { "name": "h_hud_alpha", "value": "透明度" },
     { "name": "h_conf", "value": "置信 %s" },
     { "name": "h_new_version", "value": "⤓ 新版本" },
     { "name": "h_cam_usb", "value": "USB 摄像头" },

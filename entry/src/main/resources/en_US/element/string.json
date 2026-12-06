@@ -27,7 +27,7 @@
     { "name": "p_custom", "value": "Custom" },
     { "name": "p_switched_to", "value": "Switched to %s mode" },
     { "name": "h_rec_banner", "value": "REC %s" },
-    { "name": "h_hud_alpha", "value": "HUD alpha" },
+    { "name": "h_hud_alpha", "value": "Alpha" },
     { "name": "h_conf", "value": "Conf %s" },
     { "name": "h_new_version", "value": "⤓ Update" },
     { "name": "h_cam_usb", "value": "USB cam" },
