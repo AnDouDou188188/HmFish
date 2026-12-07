@@ -134,7 +134,6 @@ export struct TopHudView {
           .backgroundColor('rgba(255,59,48,0.14)')
           .border({ width: 1, color: 'rgba(255,59,48,0.45)' })
           .width('100%').justifyContent(FlexAlign.Center)
-          .opacity(this.hudOpacity)
         }
 
         // ── 第一行（常显，折叠时也保留）：HUD 折叠徽标 / 模型名 /
@@ -150,7 +149,6 @@ export struct TopHudView {
           .borderRadius(8)
           .backgroundColor('rgba(0,229,255,0.22)')
           .border({ width: 1, color: 'rgba(0,229,255,0.55)' })
-          .opacity(this.hudOpacity)
           .onClick(() => { this.collapsed = !this.collapsed; })
 
           // ★ 语言切换胶囊（HUD 徽标旁）：点击在中/英间切换，全界面即时跟随；
@@ -165,11 +163,11 @@ export struct TopHudView {
             .border({ width: 1, color: this.langLabel === '中' ? 'rgba(255,149,0,0.9)' : 'rgba(0,229,255,0.8)' })
             .onClick(() => { this.onLangToggle?.(); })
 
-          // ★ 透明度滑条（第一排）：标签精简为"透明度"3 字，拖动实时生效，% 值常显
+          // ★ 透明度滑条（第一排）：AGC 对比度达标——下限 0.65 保证白字/深底 ≥4.5:1
           Text($r('app.string.h_hud_alpha')).fontSize(9).fontColor('#FFFFFF')
             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
             .borderRadius(7).backgroundColor('rgba(0,0,0,0.5)')
-          Slider({ value: this.localOpacity, min: 0.0, max: 0.95, step: 0.05 })
+          Slider({ value: Math.max(this.localOpacity, 0.65), min: 0.65, max: 0.95, step: 0.05 })
             .width(46)
             .trackThickness(2)
             .blockSize({ width: 8, height: 8 })
@@ -180,12 +178,11 @@ export struct TopHudView {
               this.localOpacity = v;
               this.onOpacityChange?.(v);
             })
-          Text(`${Math.round(this.localOpacity * 100)}%`)
+          Text(`${Math.round(Math.max(this.localOpacity, 0.65) * 100)}%`)
             .fontSize(9).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
             .width(30).textAlign(TextAlign.End)
           Text($r('app.string.h_conf', `${Math.round(this.confThresh * 100)}%`))
             .fontSize(10).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
-            .opacity(this.hudOpacity)
           // ★ 剩余电池电量（置信度旁）：充电中 ⚡；低电量(≤20%)红色提醒
           if (this.batterySoc >= 0) {
             Text(`${this.batteryCharging ? '⚡' : '🔋'}${this.batterySoc}%`)
@@ -193,7 +190,6 @@ export struct TopHudView {
               .fontColor(this.batteryCharging ? '#FFD60A' :
                 (this.batterySoc <= 20 ? '#FF6B5E' : '#FFFFFF'))
               .fontWeight(FontWeight.Bold)
-              .opacity(this.hudOpacity)
           }
           // ★ 版本/更新胶囊（电池旁）：有新版本青色"⤓ 新版本"，否则灰色 v2.1；
           //   点击弹应用更新面板（检查更新/下载安装包）
@@ -203,7 +199,6 @@ export struct TopHudView {
             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
             .borderRadius(7)
             .backgroundColor(this.updateAvailable ? '#00E5FF' : 'rgba(255,255,255,0.10)')
-            .opacity(this.hudOpacity)
             .onClick((): void => { this.onShowUpdateSheet?.(); })
         }.width('100%')
 
@@ -306,7 +301,7 @@ export struct TopHudView {
             Text($r('app.string.h_motion')).fontSize(10).fontColor('#FFF')
             // ★ 灵敏度跟在"运动"后面：方便查看当前触发阈值（不用进设置页）
             Text($r('app.string.h_sens', `${Math.round(this.motionSens * 100)}%`))
-              .fontSize(9).fontColor('rgba(255,255,255,0.65)')
+              .fontSize(9).fontColor('rgba(255,255,255,0.85)')
             Blank()
             Text(`${Math.round(this.motionLevel * 100)}%`)
               .fontSize(10).fontColor('#FFF').fontWeight(FontWeight.Bold)
@@ -337,22 +332,22 @@ export struct TopHudView {
             // ★ 最近 3 次水深记录+时间：最新在上，读数历史可回看
             ForEach(this.depthHistory, (r: DepthRecord) => {
               Row({ space: 5 }) {
-                Text(r.time).fontSize(9).fontColor('rgba(255,255,255,0.5)')
+                Text(r.time).fontSize(9).fontColor('rgba(255,255,255,0.85)')
                 Blank()
-                Text(`${r.cm.toFixed(0)} cm`).fontSize(9).fontColor('rgba(160,220,255,0.85)')
+                Text(`${r.cm.toFixed(0)} cm`).fontSize(9).fontColor('#A0DCFF')
               }.width('100%')
             }, (r: DepthRecord) => `${r.time}_${r.cm}`)
           }.width('100%')
         }
         }
         .width('100%')
-        .opacity(this.hudOpacity)
         }
       }
-      // ★ 顶部菜单：100% 全宽、无边框；顶部偏移=状态栏安全区高度+小间距，
-      //   不覆盖系统信号/电量等信息栏
+      // ★ 顶部菜单：100% 全宽；深色底带 0.65 保底（AGC 对比度：白字 vs 深底 ≥4.5:1）；
+      //   顶部偏移=状态栏安全区高度+小间距，不覆盖系统信号/电量等信息栏
       .width('100%')
       .padding({ left: 10, right: 10, top: 2, bottom: 8 })
+      .backgroundColor(`rgba(17, 21, 25, ${Math.max(this.hudOpacity, 0.65)})`)
       .position({ x: 0, y: this.hudTopOffset })
 
     }

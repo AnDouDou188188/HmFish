@@ -59,7 +59,7 @@ struct ActionButton {
     Text(this.isToggle ? `${this.text} ${this.isActive ? '●' : '○'}` : this.text)
       .fontSize(13)
       // ★ 默认态用较深灰色（纯白太刺眼），开启态才用高亮色
-      .fontColor(this.isActive ? this.activeColor : (this.isToggle ? '#8E8E93' : '#C7CBD1'))
+      .fontColor(this.isActive ? this.activeColor : '#C7CBD1')
       .fontWeight(this.isActive ? FontWeight.Bold : FontWeight.Normal)
       .padding({ left: 10, right: 10, top: 5, bottom: 5 })
       .borderRadius(14)
@@ -87,7 +87,7 @@ struct AutoRecordToggle {
     Text(this.armed ? $r('app.string.bp_rec_on') : $r('app.string.bp_rec_off'))
       .fontSize(9)
       // ★ 默认态深灰（与识别/水深/运动一致），开启态绿色高亮
-      .fontColor(this.armed ? '#00E676' : '#8E8E93')
+      .fontColor(this.armed ? '#00E676' : '#C7CBD1')
       .fontWeight(FontWeight.Bold)
       .textAlign(TextAlign.Center)
       .lineHeight(11)
@@ -212,7 +212,7 @@ export struct BottomPanel {
         Text('📍').fontSize(12)
         Text(this.geoRowText())
           .fontSize(12)
-          .fontColor(this.geoWatermarkOn ? '#D8DCE2' : '#8E97A3')
+          .fontColor(this.geoWatermarkOn ? '#E8EBEF' : '#C7CBD1')
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
@@ -240,14 +240,14 @@ export struct BottomPanel {
           .border({ width: 1, color: this.zoomRatio > 1.001 ? '#00E5FF' : 'rgba(255,255,255,0.35)' })
         if (this.cameraInfo.length > 0) {
           Text(this.cameraInfo)
-            .fontSize(9).fontColor('rgba(255,255,255,0.55)').fontWeight(FontWeight.Bold)
+            .fontSize(9).fontColor('rgba(255,255,255,0.85)').fontWeight(FontWeight.Bold)
         }
       }
       .width('90%').justifyContent(FlexAlign.Center).margin({ top: ROW_GAP_ZOOM })
 
       // ── 变焦滑杆行：1x~zoomMax，拖动实时回写 @Link zoomRatio 并回调 Index 生效 ──
       Row({ space: 10 }) {
-        Text('1x').fontSize(10).fontColor('#8E8E93')
+        Text('1x').fontSize(10).fontColor('#FFFFFF')
         Slider({ value: this.zoomRatio, min: 1.0, max: this.zoomMax, step: 0.1 })
           .selectedColor('#00E5FF').trackColor('rgba(255,255,255,0.2)').blockColor('#FFFFFF')
           .height(SLIDER_HEIGHT)
@@ -257,7 +257,7 @@ export struct BottomPanel {
             this.zoomRatio = clamped;
             this.onZoomChange?.(clamped);
           })
-        Text(`${this.zoomMax.toFixed(0)}x`).fontSize(10).fontColor('#8E8E93')
+        Text(`${this.zoomMax.toFixed(0)}x`).fontSize(10).fontColor('#FFFFFF')
       }
       .width('90%').margin({ top: ROW_GAP_SLIDER_TOP, bottom: ROW_GAP_SLIDER_BOTTOM })
 
@@ -313,8 +313,8 @@ export struct BottomPanel {
                 .objectFit(ImageFit.Cover)
             } else {
               Column() {
-                Text('⊞').fontSize(10).fontColor('#8E8E93').fontWeight(FontWeight.Bold).lineHeight(11)
-                Text($r('app.string.bp_gallery')).fontSize(9).fontColor('#8E8E93').fontWeight(FontWeight.Bold).lineHeight(11)
+                Text('⊞').fontSize(10).fontColor('#C7CBD1').fontWeight(FontWeight.Bold).lineHeight(11)
+                Text($r('app.string.bp_gallery')).fontSize(9).fontColor('#C7CBD1').fontWeight(FontWeight.Bold).lineHeight(11)
               }
               .justifyContent(FlexAlign.Center)
             }
@@ -352,8 +352,8 @@ export struct BottomPanel {
     //   面板背景保留 16px 下探到屏幕外，视觉仍全宽贴底；
     //   行距/滑杆高度整体收紧，少占 22px 画面
     .width('100%').padding({ top: 0, bottom: PANEL_PAD_BOTTOM }).height(PANEL_HEIGHT)
-    // ★ 半透明面板：摄像头画面完整透出（按钮自带深色底保证可读），HUD 透明度不变
-    .backgroundColor('rgba(0,0,0,0.45)')
+    // ★ 半透明面板：AGC 对比度达标——底色加深至 0.6 保证白字 ≥4.5:1（亮场景反光下亦达标）
+    .backgroundColor('rgba(0,0,0,0.6)')
     .position({ x: 0, y: '100%' }).translate({ y: -(PANEL_HEIGHT - PANEL_TUCK) })
   }
 }
