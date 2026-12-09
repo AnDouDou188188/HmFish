@@ -29,15 +29,14 @@ export interface AppSettings {
   // ★ 水深模型参数：浑浊度(0清澈/1微浑/2浑浊) + 摄像头重量(g)
   depthTurbidity: number;
   depthWeightG: number;
-  // ★ 能耗模式：0省电/1标准/2性能/3自定义 + 六项节奏参数（滑条微调立即生效）
+  // ★ 能耗模式：0省电/1标准/2性能/3自定义 + 五项节奏参数（滑条微调立即生效）
   powerMode: number;
   powerRenderMs: number;
   powerYoloMs: number;
   powerYoloIdleMs: number;
   powerSensorMs: number;
-  powerOcrMs: number;
   powerThreads: number;
-  // ★ 自定义档参数（最近一次手动微调的六项值）：点"自定义"按钮恢复这套参数
+  // ★ 自定义档参数（最近一次手动微调的五项值）：点"自定义"按钮恢复这套参数
   powerCustom: number[];
   // ★ 自动录像触发音效（开关+自定义 MP3）
   recordSoundOn: boolean;
@@ -46,26 +45,21 @@ export interface AppSettings {
   // ★ 识别框/标签画面显示开关（默认开：关闭后不画框/文字，识别与自动录像不受影响）
   drawBoxesOn: boolean;
   // ★ 画质增强（USB/手机前后置全部相机生效）：
-  //   mode 0 关 / 1 非AI(亮度+锐度+对比度+饱和度) / 2 AI增强
-  //   （超分细节 + AI降噪 + 水下去浊 + 色彩还原，修复层异步合成）
+  //   mode 0 关 / 1 标准增强（亮度+锐度+对比度+饱和度）
   usbBrightness: number;
   usbSharpness: number;
   usbEnhanceMode: number;
-  usbSrStrength: number;
   // ★ 对比度/饱和度滑条（-50~+50，替代旧版"画质增强"布尔开关）
   usbContrast: number;
   usbSaturation: number;
-  // ★ AI 增强附加模块（mode 2 内独立滑条，0~100）
-  aiDenoise: number;
-  aiClarity: number;
-  aiColorRestore: number;
   // ★ mode 枚举 v3 迁移标记：v1/v2 的 2/3/4/5（旧多模型）→ v3 的 2（AI超分）
   usbEnhanceV2: boolean;
   usbEnhanceV3: boolean;
   // ★ "参数非零但模式为关→升为非AI"迁移的一次性标记：此前该迁移每次启动都跑，
   //   用户明明选了"关闭"重启却被强行改回非AI——加标记保证只迁移一次
   usbParamModeMigrated: boolean;
-  // ★ 画中画（后台悬浮小窗）开关：退后台时用 PiP 小窗继续看画面（默认开）
+  // ★ 画中画（后台悬浮小窗）开关：退后台时用 PiP 小窗继续看画面
+  //   （默认关：后台保活属重负载行为，须用户在识别设置里主动开启）
   pipEnabled: boolean;
   // ★ 应用内自动更新：自动检查开关 / 跳过的版本 tag / 稍后提醒截止时间戳 / 上次检查时间戳
   updateAutoCheck: boolean;
@@ -121,9 +115,8 @@ export class SettingsStore {
       powerYoloMs: 300,
       powerYoloIdleMs: 800,
       powerSensorMs: 250,
-      powerOcrMs: 4000,
       powerThreads: 8,
-      powerCustom: [40, 300, 800, 4000, 250, 8],
+      powerCustom: [40, 300, 800, 250, 8],
       recordSoundOn: true,
       recordSoundName: '',
       recordSoundPath: '',
@@ -131,16 +124,12 @@ export class SettingsStore {
       usbBrightness: 0,
       usbSharpness: 0,
       usbEnhanceMode: 0,
-      usbSrStrength: 100,
       usbContrast: 0,
       usbSaturation: 0,
-      aiDenoise: 50,
-      aiClarity: 50,
-      aiColorRestore: 60,
       usbEnhanceV2: false,
       usbEnhanceV3: false,
       usbParamModeMigrated: false,
-      pipEnabled: true,
+      pipEnabled: false,
       updateAutoCheck: true,
       updateSkipTag: '',
       updateSnoozeUntil: 0,
@@ -174,11 +163,10 @@ export class SettingsStore {
     r.powerYoloMs = await p.get('powerYoloMs', 300) as number;
     r.powerYoloIdleMs = await p.get('powerYoloIdleMs', 800) as number;
     r.powerSensorMs = await p.get('powerSensorMs', 250) as number;
-    r.powerOcrMs = await p.get('powerOcrMs', 4000) as number;
     r.powerThreads = await p.get('powerThreads', 8) as number;
-    // ★ 自定义档参数：非法/缺失回退标准预设
-    r.powerCustom = parseNumList(await p.get('powerCustom', '40,300,800,4000,250,8') as string);
-    if (r.powerCustom.length !== 6) r.powerCustom = [40, 300, 800, 4000, 250, 8];
+    // ★ 自定义档参数：非法/缺失/旧版六项（含文字识别间隔）回退标准预设
+    r.powerCustom = parseNumList(await p.get('powerCustom', '40,300,800,250,8') as string);
+    if (r.powerCustom.length !== 5) r.powerCustom = [40, 300, 800, 250, 8];
     r.recordSoundOn = await p.get('recordSoundOn', true) as boolean;
     r.recordSoundName = await p.get('recordSoundName', '') as string;
     r.recordSoundPath = await p.get('recordSoundPath', '') as string;
@@ -186,7 +174,6 @@ export class SettingsStore {
     r.usbBrightness = await p.get('usbBrightness', 0) as number;
     r.usbSharpness = await p.get('usbSharpness', 0) as number;
     r.usbEnhanceMode = await p.get('usbEnhanceMode', 0) as number;
-    r.usbSrStrength = await p.get('usbSrStrength', 100) as number;
     // ★ v4 一次性迁移：旧版"画质增强"布尔开关 → 对比度/饱和度滑条（15/15）
     const oldContrast = await p.get('usbContrast', -999) as number;
     if (oldContrast === -999) {
@@ -204,16 +191,12 @@ export class SettingsStore {
     } else {
       r.usbSaturation = oldSaturation;
     }
-    // ★ AI 增强附加模块（0~100，未存储时用推荐默认）
-    r.aiDenoise = await p.get('aiDenoise', 50) as number;
-    r.aiClarity = await p.get('aiClarity', 50) as number;
-    r.aiColorRestore = await p.get('aiColorRestore', 60) as number;
     // ★ mode 枚举 v3 一次性迁移：v1/v2 的 2/3/4/5（旧多模型枚举）→ v3 的 2（AI超分）
     r.usbEnhanceV2 = await p.get('usbEnhanceV2', false) as boolean;
     r.usbEnhanceV3 = await p.get('usbEnhanceV3', false) as boolean;
     r.usbParamModeMigrated = await p.get('usbParamModeMigrated', false) as boolean;
     // ★ 画中画 + 应用内更新设置
-    r.pipEnabled = await p.get('pipEnabled', true) as boolean;
+    r.pipEnabled = await p.get('pipEnabled', false) as boolean;
     r.updateAutoCheck = await p.get('updateAutoCheck', true) as boolean;
     r.updateSkipTag = await p.get('updateSkipTag', '') as string;
     r.updateSnoozeUntil = await p.get('updateSnoozeUntil', 0) as number;
@@ -264,7 +247,6 @@ export class SettingsStore {
     if (s.powerYoloMs !== undefined) await p.put('powerYoloMs', s.powerYoloMs);
     if (s.powerYoloIdleMs !== undefined) await p.put('powerYoloIdleMs', s.powerYoloIdleMs);
     if (s.powerSensorMs !== undefined) await p.put('powerSensorMs', s.powerSensorMs);
-    if (s.powerOcrMs !== undefined) await p.put('powerOcrMs', s.powerOcrMs);
     if (s.powerThreads !== undefined) await p.put('powerThreads', s.powerThreads);
     if (s.powerCustom !== undefined) await p.put('powerCustom', s.powerCustom.join(','));
     if (s.recordSoundOn !== undefined) await p.put('recordSoundOn', s.recordSoundOn);
@@ -274,12 +256,8 @@ export class SettingsStore {
     if (s.usbBrightness !== undefined) await p.put('usbBrightness', s.usbBrightness);
     if (s.usbSharpness !== undefined) await p.put('usbSharpness', s.usbSharpness);
     if (s.usbEnhanceMode !== undefined) await p.put('usbEnhanceMode', s.usbEnhanceMode);
-    if (s.usbSrStrength !== undefined) await p.put('usbSrStrength', s.usbSrStrength);
     if (s.usbContrast !== undefined) await p.put('usbContrast', s.usbContrast);
     if (s.usbSaturation !== undefined) await p.put('usbSaturation', s.usbSaturation);
-    if (s.aiDenoise !== undefined) await p.put('aiDenoise', s.aiDenoise);
-    if (s.aiClarity !== undefined) await p.put('aiClarity', s.aiClarity);
-    if (s.aiColorRestore !== undefined) await p.put('aiColorRestore', s.aiColorRestore);
     if (s.usbEnhanceV2 !== undefined) await p.put('usbEnhanceV2', s.usbEnhanceV2);
     if (s.usbEnhanceV3 !== undefined) await p.put('usbEnhanceV3', s.usbEnhanceV3);
     if (s.usbParamModeMigrated !== undefined) await p.put('usbParamModeMigrated', s.usbParamModeMigrated);

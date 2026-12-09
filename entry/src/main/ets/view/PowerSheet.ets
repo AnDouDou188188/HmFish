@@ -5,9 +5,9 @@
 // ║  点顶部"能耗"徽标弹出。平衡流畅度与耗电：                                     ║
 // ║   1. 四档模式：省电/标准/性能（POWER_PRESETS 预设）+ 自定义（恢复上次微调）    ║
 // ║   2. 三档参数对照表：直观展示各档默认参数差异（各档参数不同）                  ║
-// ║   3. 六项节奏滑条微调：预览帧间隔 20~100ms / 识别间隔·有目标 100~1000ms /     ║
-// ║      识别间隔·空闲 300~2000ms / 文字识别间隔 1000~10000ms step500 /           ║
-// ║      水深采样间隔 100~1000ms / 推理线程数 2~8；所有更改立即保存立即生效        ║
+// ║   3. 五项节奏滑条微调：预览帧间隔 20~100ms / 识别间隔·有目标 100~1000ms /     ║
+// ║      识别间隔·空闲 300~2000ms / 水深采样间隔 100~1000ms / 推理线程数 2~8；    ║
+// ║      所有更改立即保存立即生效（native 原子参数热更新，不重建管线）             ║
 // ║      （native 原子参数热更新，不重建管线）                                    ║
 // ║                                                                              ║
 // ║ 【数据流（与 Index.ets 的交互契约）】                                         ║
@@ -17,16 +17,17 @@
 // ╚═══════════════════════════════════════════════════════════════════════════╝
 // ★ 能耗模式弹窗：三档预设 + 渲染/识别/传感节奏滑条微调
 import { POWER_PRESETS } from '../common/PowerPresets';
+import { curves } from '@kit.ArkUI';
 
 /**
- * 能耗设置弹窗：四档选择（省电/标准/性能/自定义）+ 六项节奏滑条微调
+ * 能耗设置弹窗：四档选择（省电/标准/性能/自定义）+ 五项节奏滑条微调
  * 样式照抄 MotionSheet（运动设置）：底部弹窗 + 预设行 + 滑条 + 完成按钮
  * 所有更改立即保存并立即生效（native 原子参数热更新）
  *
  * ★ 关键：@Builder 按值传参不会随状态变化刷新 UI——
  *   滑条数值/文案必须在 @Builder 体内直接读 this.localVals/localLabels（状态直读才响应刷新）
  */
-// ★ PowerSheet：能耗设置弹窗主体（四档选择 + 参数对照 + 六滑条微调）
+// ★ PowerSheet：能耗设置弹窗主体（四档选择 + 参数对照 + 五滑条微调）
 @Component
 export struct PowerSheet {
   // ★ @Watch：父组件改参数（选预设档）时同步本地缓冲，弹窗内滑条跟着跳到预设值
@@ -35,7 +36,6 @@ export struct PowerSheet {
   @Prop @Watch('syncLocal') powerYoloMs: number = 300;
   @Prop @Watch('syncLocal') powerYoloIdleMs: number = 800;
   @Prop @Watch('syncLocal') powerSensorMs: number = 250;
-  @Prop @Watch('syncLocal') powerOcrMs: number = 1500;
   @Prop @Watch('syncLocal') powerThreads: number = 8;
 
   // ── 交互回调：关闭/选预设档/自定义档/六滑条提交（松手才触发，立即生效） ──
@@ -46,14 +46,13 @@ export struct PowerSheet {
   onYoloMsChange?: (v: number) => void;
   onYoloIdleMsChange?: (v: number) => void;
   onSensorMsChange?: (v: number) => void;
-  onOcrMsChange?: (v: number) => void;
   onThreadsChange?: (v: number) => void;
 
   @State appear: boolean = false;
-  // ★ 六滑条本地缓冲（与滑条同单位）：拖动期间只更新本地值，松手才提交父组件
-  @State localVals: number[] = [40, 300, 800, 1500, 250, 8];
+  // ★ 五滑条本地缓冲（与滑条同单位）：拖动期间只更新本地值，松手才提交父组件
+  @State localVals: number[] = [40, 300, 800, 250, 8];
   // ★ 数值文案（@Builder 体内直读才刷新，不能按值传入）
-  @State localLabels: string[] = ['40ms', '300ms', '800ms', '4.0s', '250ms', '8'];
+  @State localLabels: string[] = ['40ms', '300ms', '800ms', '250ms', '8'];
 
   aboutToAppear(): void {
     this.syncLocal();
@@ -63,16 +62,15 @@ export struct PowerSheet {
   // ★ 本地缓冲与 @Prop 对齐（初始化 + 父组件改参数时同步）
   private syncLocal(): void {
     this.localVals = [this.powerRenderMs, this.powerYoloMs, this.powerYoloIdleMs,
-      this.powerOcrMs, this.powerSensorMs, this.powerThreads];
+      this.powerSensorMs, this.powerThreads];
     this.localLabels = [this.fmtVal(0, this.localVals[0]), this.fmtVal(1, this.localVals[1]),
       this.fmtVal(2, this.localVals[2]), this.fmtVal(3, this.localVals[3]),
-      this.fmtVal(4, this.localVals[4]), this.fmtVal(5, this.localVals[5])];
+      this.fmtVal(4, this.localVals[4])];
   }
 
-  // ★ 各滑条数值文案（3=文字间隔转秒、5=线程无单位，其余 ms）
+  // ★ 各滑条数值文案（4=线程无单位，其余 ms）
   private fmtVal(idx: number, v: number): string {
-    if (idx === 3) return `${(v / 1000).toFixed(1)}s`;
-    if (idx === 5) return `${v}`;
+    if (idx === 4) return `${v}`;
     return `${v}ms`;
   }
 
@@ -82,10 +80,10 @@ export struct PowerSheet {
       Column()
         .width('100%').height('100%')
         .backgroundColor(this.appear ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0)')
-        .animation({ duration: 220, curve: Curve.EaseOut })
+        .animation({ duration: 220, curve: curves.springCurve(0, 1, 200, 22) })
         .onClick(() => this.onClose?.())
 
-      // ── 底部面板容器：translate 620→0 上滑入场，限高 82% ──
+      // ── 底部面板容器：淡入入场（AGC 转场规范：淡入淡出+弹簧曲线，禁位移），限高 82% ──
       Column() {
         Row()
           .width(42).height(4).borderRadius(2)
@@ -116,7 +114,7 @@ export struct PowerSheet {
           .borderRadius(20)
           .onClick(() => this.onClose?.())
 
-        // ── 滚动配置区：四档 pill + 三档参数对照 + 六节奏滑条 ──
+        // ── 滚动配置区：四档 pill + 三档参数对照 + 五节奏滑条 ──
         Scroll() {
           Column() {
             // ───── 四档选择：省电/标准/性能 + 自定义 ─────
@@ -146,7 +144,7 @@ export struct PowerSheet {
                     .fontColor(this.powerMode === mode ? this.presetColor(mode) : '#8E97A3')
                     .fontWeight(FontWeight.Bold)
                     .width(30)
-                  Text($r('app.string.pw_preset_row', p[0], p[1], p[2], Math.floor(p[3] / 1000), p[4], p[5]))
+                  Text($r('app.string.pw_preset_row', p[0], p[1], p[2], p[3], p[4]))
                     .fontSize(10)
                     .fontColor(this.powerMode === mode ? '#EDEFF2' : '#6E7681')
                     .layoutWeight(1)
@@ -162,18 +160,16 @@ export struct PowerSheet {
             .backgroundColor('rgba(255,255,255,0.04)')
             .border({ width: 1, color: 'rgba(255,255,255,0.06)' })
 
-            // ───── 节奏参数滑条 ─────（idx 对应 localVals 下标，松手提交）
+            // ───── 节奏参数滑条 ─────（idx 对应 localVals 下标，松手提交；0~4：预览/识别/空闲/水深/线程）
             this.sliderRow(0, '◐', $r('app.string.pw_preview_gap'), 20, 100, 10,
               (v: number): void => { this.onRenderMsChange?.(v); })
             this.sliderRow(1, '◎', $r('app.string.pw_gap_active'), 100, 1000, 50,
               (v: number): void => { this.onYoloMsChange?.(v); })
             this.sliderRow(2, '○', $r('app.string.pw_gap_idle'), 300, 2000, 100,
               (v: number): void => { this.onYoloIdleMsChange?.(v); })
-            this.sliderRow(3, '⌗', $r('app.string.pw_ocr_gap'), 1000, 10000, 500,
-              (v: number): void => { this.onOcrMsChange?.(v); })
-            this.sliderRow(4, '≈', $r('app.string.pw_depth_gap'), 100, 1000, 50,
+            this.sliderRow(3, '≈', $r('app.string.pw_depth_gap'), 100, 1000, 50,
               (v: number): void => { this.onSensorMsChange?.(v); })
-            this.sliderRow(5, '☰', $r('app.string.pw_threads'), 2, 8, 2,
+            this.sliderRow(4, '☰', $r('app.string.pw_threads'), 2, 8, 2,
               (v: number): void => { this.onThreadsChange?.(v); })
 
             Text($r('app.string.pw_desc'))
@@ -192,8 +188,8 @@ export struct PowerSheet {
       .constraintSize({ maxHeight: '82%' })
       .backgroundColor('#16191F')
       .borderRadius({ topLeft: 24, topRight: 24 })
-      .translate({ y: this.appear ? 0 : 620 })
-      .animation({ duration: 280, curve: Curve.EaseOut })
+      .opacity(this.appear ? 1 : 0)
+      .animation({ duration: 280, curve: curves.springCurve(0, 1, 200, 22) })
     }
     .width('100%').height('100%')
   }

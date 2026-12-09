@@ -16,6 +16,7 @@
 // ★ 识别设置弹窗：YOLO 模型选择、自动录像类别、置信度阈值、
 //   语音播报/识别朗读/触发音效（画面增强/识别框/人脸已迁至画面设置弹窗）
 import { ModelInfo } from '../common/ModelManager';
+import { curves } from '@kit.ArkUI';
 
 /**
  * 识别设置弹窗：模型切换、自动录像类别勾选、置信度阈值
@@ -53,7 +54,7 @@ export struct ModelSheet {
   // ★ 滑条本地缓冲：拖动期间只更新本地值，松手才提交父组件
   @State localConfPct: number = 25;
 
-  // ★ 入场：百分比本地缓冲对齐父状态；延时 30ms 置 appear 触发上滑动画
+  // ★ 入场：百分比本地缓冲对齐父状态；延时 30ms 置 appear 触发淡入动画
   aboutToAppear(): void {
     this.localConfPct = this.confThresh * 100;
     setTimeout(() => { this.appear = true; }, 30);
@@ -130,10 +131,10 @@ export struct ModelSheet {
       Column()
         .width('100%').height('100%')
         .backgroundColor(this.appear ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0)')
-        .animation({ duration: 220, curve: Curve.EaseOut })
+        .animation({ duration: 220, curve: curves.springCurve(0, 1, 200, 22) })
         .onClick(() => this.onClose?.())
 
-      // ── 底部面板容器：translate 620→0 上滑入场，限高 82%，滚动区自适应 ──
+      // ── 底部面板容器：淡入入场（AGC 转场规范：淡入淡出+弹簧曲线，禁位移），限高 82%，滚动区自适应 ──
       Column() {
         Row()
           .width(42).height(4).borderRadius(2)
@@ -334,8 +335,8 @@ export struct ModelSheet {
       .constraintSize({ maxHeight: '82%' })
       .backgroundColor('#16191F')
       .borderRadius({ topLeft: 24, topRight: 24 })
-      .translate({ y: this.appear ? 0 : 620 })
-      .animation({ duration: 280, curve: Curve.EaseOut })
+      .opacity(this.appear ? 1 : 0)
+      .animation({ duration: 280, curve: curves.springCurve(0, 1, 200, 22) })
     }
     .width('100%').height('100%')
   }

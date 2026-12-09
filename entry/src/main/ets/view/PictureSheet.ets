@@ -4,37 +4,31 @@
 // ║ 【组件职责】                                                                 ║
 // ║  点顶部"画面"徽标弹出。集中管理"画面长什么样"与"画不画框"：                    ║
 // ║   1. 显示识别框和文字开关（只管画不画，识别/朗读/自动录像不受影响）            ║
-// ║   2. 人脸识别开关（SCRFD + 106 关键点 + 性别年龄颜值标注）                     ║
-// ║   3. 画面增强三模式（USB + 手机前后置全部相机生效）：                          ║
-// ║      非 AI：亮度/锐度/对比度/饱和度四滑条 + 水下推荐值一键恢复（不占算力）      ║
-// ║      AI：超分(QuickSRNet)/降噪(联合双边滤波)/水下去浊(暗通道先验)/             ║
-// ║           色彩还原(灰世界白平衡) 四模块独立滑条，修复层异步合成不卡预览        ║
+// ║   2. 画面增强（USB + 手机前后置全部相机生效）：                                ║
+// ║      亮度/锐度/对比度/饱和度四滑条 + 水下推荐值一键恢复（不占算力）            ║
 // ║                                                                              ║
 // ║ 【数据流（与 Index.ets 的交互契约）】                                         ║
 // ║  全部 @Prop 下发 + onXxx 上抛（Index 落盘并热更新 native 管线）；             ║
-// ║  八个滑条各自本地缓冲、松手提交；"完成"按钮 commitAndClose 兜底提交当前        ║
+// ║  四个滑条各自本地缓冲、松手提交；"完成"按钮 commitAndClose 兜底提交当前        ║
 // ║  模式全部滑条值（防拖动中断丢值）再关闭弹窗                                   ║
 // ╚═══════════════════════════════════════════════════════════════════════════╝
-// ★ 画面设置弹窗：识别框/文字开关、画面增强（三模式 + 亮度/锐度/对比度/
-//   饱和度滑条 + 恢复水下默认值 + AI 四模块：超分/降噪/去浊/色彩）
-// ★ PictureSheet：画面设置弹窗主体（显示开关/增强三模式条件分段渲染）
+// ★ 画面设置弹窗：识别框/文字开关、画面增强（模式 + 亮度/锐度/对比度/饱和度滑条
+//   + 恢复水下默认值）
+// ★ PictureSheet：画面设置弹窗主体（显示开关/增强模式条件分段渲染）
+import { curves } from '@kit.ArkUI';
+
 @Component
 export struct PictureSheet {
   // ★ 识别框/标签画面显示开关：关闭后画面干净不画框/文字（识别与自动录像不受影响）
   @Prop drawBoxesOn: boolean = true;
-  // ★ 画面增强（USB + 手机前后置全部相机生效）：
-  //   模式 0关/1非AI(亮度+锐度+对比度+饱和度)/2 AI增强(超分+降噪+去浊+色彩还原)
+  // ★ 画面增强（USB + 手机前后置全部相机生效）：模式 0关/1标准增强
+  //   （亮度+锐度+对比度+饱和度）
   @Prop usbBrightness: number = 0;
   @Prop usbSharpness: number = 0;
   @Prop usbContrast: number = 0;
   @Prop usbSaturation: number = 0;
   @Prop usbEnhanceMode: number = 0;
-  @Prop usbSrStrength: number = 100;
-  // ★ AI 增强附加模块（mode 2 内独立滑条 0~100，修复层异步合成）
-  @Prop aiDenoise: number = 50;
-  @Prop aiClarity: number = 50;
-  @Prop aiColorRestore: number = 60;
-  // ── 交互回调：关闭/画框开关/模式切换/八滑条提交/水下默认值 ──
+  // ── 交互回调：关闭/画框开关/模式切换/四滑条提交/水下默认值 ──
   onClose?: () => void;
   onDrawBoxesToggle?: () => void;
   onUsbModeChange?: (m: number) => void;
@@ -42,11 +36,7 @@ export struct PictureSheet {
   onUsbSharpnessChange?: (v: number) => void;
   onUsbContrastChange?: (v: number) => void;
   onUsbSaturationChange?: (v: number) => void;
-  onUsbSrStrengthChange?: (v: number) => void;
   onUsbResetDefaults?: () => void;
-  onAiDenoiseChange?: (v: number) => void;
-  onAiClarityChange?: (v: number) => void;
-  onAiColorRestoreChange?: (v: number) => void;
 
   @State appear: boolean = false;
   // ★ 滑条本地缓冲：拖动期间只更新本地值，松手才提交父组件
@@ -54,36 +44,23 @@ export struct PictureSheet {
   @State localUsbSharp: number = 0;
   @State localUsbContrast: number = 0;
   @State localUsbSaturation: number = 0;
-  @State localSrStrength: number = 100;
-  @State localAiDenoise: number = 50;
-  @State localAiClarity: number = 50;
-  @State localAiColorRestore: number = 60;
 
-  // ★ 入场：八个滑条本地缓冲对齐父状态；延时 30ms 置 appear 触发上滑动画
+  // ★ 入场：四个滑条本地缓冲对齐父状态；延时 30ms 置 appear 触发淡入动画
   aboutToAppear(): void {
     this.localUsbBright = this.usbBrightness;
     this.localUsbSharp = this.usbSharpness;
     this.localUsbContrast = this.usbContrast;
     this.localUsbSaturation = this.usbSaturation;
-    this.localSrStrength = this.usbSrStrength;
-    this.localAiDenoise = this.aiDenoise;
-    this.localAiClarity = this.aiClarity;
-    this.localAiColorRestore = this.aiColorRestore;
     setTimeout(() => { this.appear = true; }, 30);
   }
 
-  // ★ 完成：提交当前模式全部本地滑条值（兜底防拖动中断丢值）并关闭弹窗
+  // ★ 完成：提交增强模式全部本地滑条值（兜底防拖动中断丢值）并关闭弹窗
   commitAndClose(): void {
     if (this.usbEnhanceMode === 1) {
       if (this.localUsbBright !== this.usbBrightness) this.onUsbBrightnessChange?.(this.localUsbBright);
       if (this.localUsbSharp !== this.usbSharpness) this.onUsbSharpnessChange?.(this.localUsbSharp);
       if (this.localUsbContrast !== this.usbContrast) this.onUsbContrastChange?.(this.localUsbContrast);
       if (this.localUsbSaturation !== this.usbSaturation) this.onUsbSaturationChange?.(this.localUsbSaturation);
-    } else if (this.usbEnhanceMode === 2) {
-      if (this.localSrStrength !== this.usbSrStrength) this.onUsbSrStrengthChange?.(this.localSrStrength);
-      if (this.localAiDenoise !== this.aiDenoise) this.onAiDenoiseChange?.(this.localAiDenoise);
-      if (this.localAiClarity !== this.aiClarity) this.onAiClarityChange?.(this.localAiClarity);
-      if (this.localAiColorRestore !== this.aiColorRestore) this.onAiColorRestoreChange?.(this.localAiColorRestore);
     }
     this.onClose?.();
   }
@@ -101,7 +78,7 @@ export struct PictureSheet {
     .margin({ top: 20, bottom: 10 })
   }
 
-  // ★ USB 增强模式 pill：选中高亮，点击切换（0关/1非AI/2 AI超分）
+  // ★ USB 增强模式 pill：选中高亮，点击切换（0关/1标准增强）
   @Builder
   UsbModePill(label: ResourceStr, mode: number) {
     Text(label)
@@ -127,10 +104,10 @@ export struct PictureSheet {
       Column()
         .width('100%').height('100%')
         .backgroundColor(this.appear ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0)')
-        .animation({ duration: 220, curve: Curve.EaseOut })
+        .animation({ duration: 220, curve: curves.springCurve(0, 1, 200, 22) })
         .onClick(() => this.onClose?.())
 
-      // ── 底部面板容器：translate 620→0 上滑入场，限高 82%，底部"完成"常显 ──
+      // ── 底部面板容器：淡入入场（AGC 转场规范：淡入淡出+弹簧曲线，禁位移），限高 82%，底部"完成"常显 ──
       Column() {
         Row()
           .width(42).height(4).borderRadius(2)
@@ -147,7 +124,7 @@ export struct PictureSheet {
         .width('100%')
         .padding({ left: 20, right: 10, top: 12 })
 
-        // ── 滚动配置区：按 usbEnhanceMode 条件渲染 非 AI 四滑条 / AI 四模块 ──
+        // ── 滚动配置区：按 usbEnhanceMode 条件渲染 关闭说明 / 增强四滑条 ──
         Scroll() {
           Column() {
             // ★ 画面显示：识别框和文字开关（关闭后画面干净不画框/文字）
@@ -170,13 +147,12 @@ export struct PictureSheet {
               .fontSize(10).fontColor('#8E97A3')
               .width('100%').margin({ top: 6 })
 
-            // ★ 画面增强：USB + 手机前后置全部相机生效（3 模式：关/非AI/AI增强）
+            // ★ 画面增强：USB + 手机前后置全部相机生效（关/标准增强）
             this.SectionTitle('▣', $r('app.string.ps_enhance'), $r('app.string.ps_all_cams'))
 
             Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
               this.UsbModePill($r('app.string.c_opt_off'), 0)
               this.UsbModePill($r('app.string.ps_nonai'), 1)
-              this.UsbModePill($r('app.string.ps_ai'), 2)
             }
             .width('100%')
             .margin({ top: 12, bottom: 2 })
@@ -185,7 +161,7 @@ export struct PictureSheet {
               Text($r('app.string.ps_enh_off_desc'))
                 .fontSize(10).fontColor('#8E97A3')
                 .width('100%').margin({ top: 6 })
-            } else if (this.usbEnhanceMode === 1) {
+            } else {
               Text($r('app.string.ps_nonai_desc'))
                 .fontSize(10).fontColor('#8E97A3')
                 .width('100%').margin({ top: 6 })
@@ -326,142 +302,6 @@ export struct PictureSheet {
                 Text($r('app.string.ps_vivid')).fontSize(10).fontColor('#8E97A3')
               }
               .width('100%')
-            } else {
-              Text($r('app.string.ps_ai_desc'))
-                .fontSize(10).fontColor('#8E97A3')
-                .width('100%').margin({ top: 6 })
-
-              // ── 模块 1：AI 超分细节 ──
-              Row({ space: 6 }) {
-                Text('🎛').fontSize(13).fontColor('#00E5FF')
-                Text($r('app.string.ps_sr')).fontSize(14).fontColor('#EDEFF2').fontWeight(FontWeight.Bold)
-                Blank()
-                Text(this.localSrStrength > 0 ? `${this.localSrStrength.toFixed(0)}%` : $r('app.string.c_opt_off'))
-                  .fontSize(13).fontColor(this.localSrStrength > 0 ? '#00E5FF' : '#6E7681')
-                  .fontWeight(FontWeight.Bold)
-              }
-              .width('100%')
-              .margin({ top: 14, bottom: 8 })
-
-              Row({ space: 10 }) {
-                Text($r('app.string.c_opt_off')).fontSize(10).fontColor('#8E97A3')
-                Slider({ value: this.localSrStrength, min: 0, max: 100, step: 5 })
-                  .layoutWeight(1)
-                  .selectedColor('#00E5FF')
-                  .trackColor('rgba(255,255,255,0.15)')
-                  .blockColor('#FFFFFF')
-                  .onChange((v: number, mode: SliderChangeMode) => {
-                    this.localSrStrength = v;
-                    if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
-                      this.onUsbSrStrengthChange?.(v);
-                    }
-                  })
-                Text($r('app.string.ps_max')).fontSize(10).fontColor('#8E97A3')
-              }
-              .width('100%')
-
-              Text($r('app.string.ps_sr_desc'))
-                .fontSize(10).fontColor('#8E97A3')
-                .width('100%').margin({ top: 6 })
-
-              // ── 模块 2：AI 降噪 ──
-              Row({ space: 6 }) {
-                Text('🔇').fontSize(13).fontColor('#00E5FF')
-                Text($r('app.string.ps_denoise')).fontSize(14).fontColor('#EDEFF2').fontWeight(FontWeight.Bold)
-                Blank()
-                Text(this.localAiDenoise > 0 ? `${this.localAiDenoise.toFixed(0)}%` : $r('app.string.c_opt_off'))
-                  .fontSize(13).fontColor(this.localAiDenoise > 0 ? '#00E5FF' : '#6E7681')
-                  .fontWeight(FontWeight.Bold)
-              }
-              .width('100%')
-              .margin({ top: 16, bottom: 8 })
-
-              Row({ space: 10 }) {
-                Text($r('app.string.c_opt_off')).fontSize(10).fontColor('#8E97A3')
-                Slider({ value: this.localAiDenoise, min: 0, max: 100, step: 5 })
-                  .layoutWeight(1)
-                  .selectedColor('#00E5FF')
-                  .trackColor('rgba(255,255,255,0.15)')
-                  .blockColor('#FFFFFF')
-                  .onChange((v: number, mode: SliderChangeMode) => {
-                    this.localAiDenoise = v;
-                    if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
-                      this.onAiDenoiseChange?.(v);
-                    }
-                  })
-                Text($r('app.string.ps_max')).fontSize(10).fontColor('#8E97A3')
-              }
-              .width('100%')
-
-              Text($r('app.string.ps_denoise_desc'))
-                .fontSize(10).fontColor('#8E97A3')
-                .width('100%').margin({ top: 6 })
-
-              // ── 模块 3：AI 水下去浊 ──
-              Row({ space: 6 }) {
-                Text('🌊').fontSize(13).fontColor('#00E5FF')
-                Text($r('app.string.ps_defog')).fontSize(14).fontColor('#EDEFF2').fontWeight(FontWeight.Bold)
-                Blank()
-                Text(this.localAiClarity > 0 ? `${this.localAiClarity.toFixed(0)}%` : $r('app.string.c_opt_off'))
-                  .fontSize(13).fontColor(this.localAiClarity > 0 ? '#00E5FF' : '#6E7681')
-                  .fontWeight(FontWeight.Bold)
-              }
-              .width('100%')
-              .margin({ top: 16, bottom: 8 })
-
-              Row({ space: 10 }) {
-                Text($r('app.string.c_opt_off')).fontSize(10).fontColor('#8E97A3')
-                Slider({ value: this.localAiClarity, min: 0, max: 100, step: 5 })
-                  .layoutWeight(1)
-                  .selectedColor('#00E5FF')
-                  .trackColor('rgba(255,255,255,0.15)')
-                  .blockColor('#FFFFFF')
-                  .onChange((v: number, mode: SliderChangeMode) => {
-                    this.localAiClarity = v;
-                    if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
-                      this.onAiClarityChange?.(v);
-                    }
-                  })
-                Text($r('app.string.ps_max')).fontSize(10).fontColor('#8E97A3')
-              }
-              .width('100%')
-
-              Text($r('app.string.ps_defog_desc'))
-                .fontSize(10).fontColor('#8E97A3')
-                .width('100%').margin({ top: 6 })
-
-              // ── 模块 4：AI 色彩还原 ──
-              Row({ space: 6 }) {
-                Text('🎨').fontSize(13).fontColor('#00E5FF')
-                Text($r('app.string.ps_color')).fontSize(14).fontColor('#EDEFF2').fontWeight(FontWeight.Bold)
-                Blank()
-                Text(this.localAiColorRestore > 0 ? `${this.localAiColorRestore.toFixed(0)}%` : $r('app.string.c_opt_off'))
-                  .fontSize(13).fontColor(this.localAiColorRestore > 0 ? '#00E5FF' : '#6E7681')
-                  .fontWeight(FontWeight.Bold)
-              }
-              .width('100%')
-              .margin({ top: 16, bottom: 8 })
-
-              Row({ space: 10 }) {
-                Text($r('app.string.c_opt_off')).fontSize(10).fontColor('#8E97A3')
-                Slider({ value: this.localAiColorRestore, min: 0, max: 100, step: 5 })
-                  .layoutWeight(1)
-                  .selectedColor('#00E5FF')
-                  .trackColor('rgba(255,255,255,0.15)')
-                  .blockColor('#FFFFFF')
-                  .onChange((v: number, mode: SliderChangeMode) => {
-                    this.localAiColorRestore = v;
-                    if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
-                      this.onAiColorRestoreChange?.(v);
-                    }
-                  })
-                Text($r('app.string.ps_max')).fontSize(10).fontColor('#8E97A3')
-              }
-              .width('100%')
-
-              Text($r('app.string.ps_color_desc'))
-                .fontSize(10).fontColor('#8E97A3')
-                .width('100%').margin({ top: 6 })
             }
           }
           .width('100%')
@@ -494,8 +334,8 @@ export struct PictureSheet {
       .constraintSize({ maxHeight: '82%' })
       .backgroundColor('#16191F')
       .borderRadius({ topLeft: 24, topRight: 24 })
-      .translate({ y: this.appear ? 0 : 620 })
-      .animation({ duration: 280, curve: Curve.EaseOut })
+      .opacity(this.appear ? 1 : 0)
+      .animation({ duration: 280, curve: curves.springCurve(0, 1, 200, 22) })
     }
     .width('100%').height('100%')
   }

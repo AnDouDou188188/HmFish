@@ -13,8 +13,8 @@
 // ║  @Prop，松手（End/Click）才提交，避免拖动被父状态回写打断                    ║
 // ║                                                                              ║
 // ║ 【视觉结构】                                                                 ║
-// ║  全屏遮罩（点击关闭，220ms 淡入）+ 底部上滑面板（拖拽条/标题行/确认按钮      ║
-// ║  置顶常显/内容区）；appear 状态驱动遮罩淡入 + 面板 translate 上滑入场         ║
+// ║  全屏遮罩（点击关闭，220ms 淡入）+ 底部面板（拖拽条/标题行/确认按钮      ║
+// ║  置顶常显/内容区）；appear 状态驱动遮罩与面板淡入（弹簧曲线）             ║
 // ╚═══════════════════════════════════════════════════════════════════════════╝
 /**
  * 水深设置弹窗：水深检测开关、水的浑浊度、摄像头重量(g)
@@ -23,6 +23,8 @@
  * 样式照抄 MotionSheet：底部弹窗 + 开关行 + 选择行 + 滑条 + 完成按钮
  */
 // ★ DepthSheet：水深设置弹窗主体（开关/浑浊度/重量三段配置）
+import { curves } from '@kit.ArkUI';
+
 @Component
 export struct DepthSheet {
   // ★ 当前配置（Index 持有真值下发）：检测开关/浑浊度档位(0~2)/摄像头重量(g)
@@ -40,7 +42,7 @@ export struct DepthSheet {
   // ★ 滑条本地缓冲：拖动期间只更新本地值，松手才提交父组件
   @State localWeightG: number = 30;
 
-  // ★ 入场：本地缓冲对齐父状态；延时 30ms 置 appear，让面板先完成布局再播上滑动画
+  // ★ 入场：本地缓冲对齐父状态；延时 30ms 置 appear，让面板先完成布局再播淡入动画
   aboutToAppear(): void {
     this.localWeightG = this.depthWeightG;
     setTimeout(() => { this.appear = true; }, 30);
@@ -67,10 +69,10 @@ export struct DepthSheet {
       Column()
         .width('100%').height('100%')
         .backgroundColor(this.appear ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0)')
-        .animation({ duration: 220, curve: Curve.EaseOut })
+        .animation({ duration: 220, curve: curves.springCurve(0, 1, 200, 22) })
         .onClick(() => this.onClose?.())
 
-      // ── 底部面板容器：translate 620→0 上滑入场，限高 82% 防满屏 ──
+      // ── 底部面板容器：淡入入场（AGC 转场规范：淡入淡出+弹簧曲线，禁位移），限高 82% 防满屏 ──
       Column() {
         Row()
           .width(42).height(4).borderRadius(2)
@@ -172,8 +174,8 @@ export struct DepthSheet {
       .constraintSize({ maxHeight: '82%' })
       .backgroundColor('#16191F')
       .borderRadius({ topLeft: 24, topRight: 24 })
-      .translate({ y: this.appear ? 0 : 620 })
-      .animation({ duration: 280, curve: Curve.EaseOut })
+      .opacity(this.appear ? 1 : 0)
+      .animation({ duration: 280, curve: curves.springCurve(0, 1, 200, 22) })
     }
     .width('100%').height('100%')
   }

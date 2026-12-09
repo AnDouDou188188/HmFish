@@ -347,16 +347,15 @@ struct Index {
   @State recordSheetVisible: boolean = false;
   @State recordDurationSec: number = 10;
 
-  // ★ 能耗模式（0省电/1标准/2性能/3自定义）+ 六项节奏参数 + 设置弹窗
+  // ★ 能耗模式（0省电/1标准/2性能/3自定义）+ 五项节奏参数 + 设置弹窗
   @State powerMode: number = 1;
   @State powerRenderMs: number = 40;
   @State powerYoloMs: number = 300;
   @State powerYoloIdleMs: number = 800;
   @State powerSensorMs: number = 250;
-  @State powerOcrMs: number = 1500;
   @State powerThreads: number = 8;
   // ★ 自定义档参数（最近一次手动微调）：点"自定义"按钮恢复这套参数
-  @State powerCustom: number[] = [40, 300, 800, 1500, 250, 8];
+  @State powerCustom: number[] = [40, 300, 800, 250, 8];
   @State powerSheetVisible: boolean = false;
 
 
@@ -384,16 +383,11 @@ struct Index {
   @State drawBoxesOn: boolean = true;
   // ★ 画质增强：亮度/锐度/对比度/饱和度滑条（USB + 手机前后置全部相机生效）
   @State usbBrightness: number = 0;
-  // ★ 画质增强模式：0关/1非AI/2 AI增强（超分+降噪+去浊+色彩还原）
+  // ★ 画质增强模式：0关/1标准增强
   @State usbEnhanceMode: number = 0;
   @State usbSharpness: number = 0;
-  @State usbSrStrength: number = 100;
   @State usbContrast: number = 0;
   @State usbSaturation: number = 0;
-  // ★ AI 增强附加模块（mode 2 内独立滑条 0~100，修复层异步合成）
-  @State aiDenoise: number = 50;
-  @State aiClarity: number = 50;
-  @State aiColorRestore: number = 60;
   @State pictureSheetVisible: boolean = false;
 
   // ★ 电池电量（置信度旁显示）：batterySOC 0~100，-1 表示尚未取到；60s 轮询刷新
@@ -529,7 +523,6 @@ struct Index {
         powerYoloMs: this.powerYoloMs,
         powerYoloIdleMs: this.powerYoloIdleMs,
         powerSensorMs: this.powerSensorMs,
-        powerOcrMs: this.powerOcrMs,
         powerThreads: this.powerThreads,
         powerCustom: this.powerCustom,
         recordSoundOn: this.recordSoundOn,
@@ -539,12 +532,8 @@ struct Index {
         usbBrightness: this.usbBrightness,
         usbSharpness: this.usbSharpness,
         usbEnhanceMode: this.usbEnhanceMode,
-        usbSrStrength: this.usbSrStrength,
         usbContrast: this.usbContrast,
         usbSaturation: this.usbSaturation,
-        aiDenoise: this.aiDenoise,
-        aiClarity: this.aiClarity,
-        aiColorRestore: this.aiColorRestore,
         pipEnabled: this.pipEnabled,
         updateAutoCheck: this.updateAutoCheck,
         appLang: this.appLangExplicit,
@@ -691,15 +680,10 @@ struct Index {
       this.powerYoloMs = s.powerYoloMs;
       this.powerYoloIdleMs = s.powerYoloIdleMs;
       this.powerSensorMs = s.powerSensorMs;
-      this.powerOcrMs = s.powerOcrMs;
-      // ★ 旧版迁移：旧标准档触发间隔 4000ms 滞后明显，统一迁到新标准 1500ms
-      if (this.powerOcrMs === 4000) {
-        this.powerOcrMs = 1500;
-      }
       this.powerThreads = s.powerThreads;
-      // ★ 自定义档参数恢复（非法长度回退标准预设）
-      this.powerCustom = s.powerCustom.length === 6
-        ? s.powerCustom : [40, 300, 800, 1500, 250, 8];
+      // ★ 自定义档参数恢复（非法长度/旧版六项回退标准预设）
+      this.powerCustom = s.powerCustom.length === 5
+        ? s.powerCustom : [40, 300, 800, 250, 8];
       // ★ 触发音效恢复（自定义 MP3 文件校验存在才启用）
       this.recordSoundOn = s.recordSoundOn;
       this.recordSoundName = s.recordSoundName;
@@ -724,12 +708,8 @@ struct Index {
       this.usbBrightness = s.usbBrightness;
       this.usbSharpness = s.usbSharpness;
       this.usbEnhanceMode = s.usbEnhanceMode;
-      this.usbSrStrength = s.usbSrStrength;
       this.usbContrast = s.usbContrast;
       this.usbSaturation = s.usbSaturation;
-      this.aiDenoise = s.aiDenoise;
-      this.aiClarity = s.aiClarity;
-      this.aiColorRestore = s.aiColorRestore;
       // ★ 画中画后台识别 + 应用内更新设置恢复
       this.pipEnabled = s.pipEnabled;
       this.updateAutoCheck = s.updateAutoCheck;
@@ -744,7 +724,7 @@ struct Index {
       } catch (_) {
         this.appVersion = '';
       }
-      // ★ 旧版迁移（一次性）：仅存增强参数但模式为关 → 升级为非AI增强模式；
+      // ★ 旧版迁移（一次性）：仅存增强参数但模式为关 → 升级为标准增强模式；
       //   之前每次启动都执行，用户选"关闭"重启后被强行改回——加迁移标记只跑一次
       if (!s.usbParamModeMigrated) {
         if ((this.usbBrightness !== 0 || this.usbSharpness !== 0 ||
@@ -752,6 +732,10 @@ struct Index {
           this.usbEnhanceMode = 1;
         }
         SettingsStore.save({ usbParamModeMigrated: true });
+      }
+      // ★ AI 增强模式（旧版 2）已随 OCR 组件整体移除：升级安装残留降级为标准增强
+      if (this.usbEnhanceMode > 1) {
+        this.usbEnhanceMode = 1;
       }
       let durSec = Math.round(s.recordDurationMs / 1000);
       if (durSec < 5) durSec = 5;
@@ -791,18 +775,6 @@ struct Index {
       // ★ 识别框显示开关 + USB 画质增强恢复（native 原子热更新）
       try { entry.setDrawBoxesEnabled(this.drawBoxesOn); } catch (_) {}
       this.applyUsbEnhanceSettings();
-      // ★ AI 超分模式恢复：rawfile 提取模型 + initSr（就绪前自动走普通路径兜底）；
-      //   失败降级非AI增强并落盘，避免 AI 模式重启后静默失效被误认为设置没保存
-      if (this.usbEnhanceMode >= 2) {
-        this.initSrModel(this.usbEnhanceMode).then((ok: boolean): void => {
-          if (!ok && this.usbEnhanceMode >= 2) {
-            this.usbEnhanceMode = 1;
-            this.applyUsbEnhanceSettings();
-            this.persistSettings();
-            this.showToast(this.tr($r('app.string.i_sr_recover_fail')));
-          }
-        });
-      }
       // ★ 电池电量：置信度旁显示，60s 轮询刷新
       this.startBatteryPoll();
       // ★ 应用更新：每小时 tick + 启动 20s 首检（内部 24h 节流）
@@ -818,9 +790,8 @@ struct Index {
         this.powerRenderMs = p[0];
         this.powerYoloMs = p[1];
         this.powerYoloIdleMs = p[2];
-        this.powerOcrMs = p[3];
-        this.powerSensorMs = p[4];
-        this.powerThreads = p[5];
+        this.powerSensorMs = p[3];
+        this.powerThreads = p[4];
       }
       // ★ 能耗模式：节奏参数 + 推理线程数立即应用（native 原子热更新）
       this.applyPowerParams();
@@ -905,7 +876,11 @@ struct Index {
     this.persistSettings();
     // ★ PiP 保活：预览在跑 + 控制器就绪 → 相机/管线/识别原样保留，
     //   尝试主动拉起小窗并武装 3s 看门狗（未拉起 → stopForBackground 省电）
-    if (this.pipEnabled && this.pipReady && this.previewReady && !this.switching) {
+    const pipPath = this.pipEnabled && this.pipReady && this.previewReady && !this.switching;
+    // ★ 系统级 autoStart 与本次后台决策同步：不走 PiP 路径时必须解除，
+    //   否则退后台瞬间系统仍会自动拉起小窗（此时管线已释放 → 黑窗/冻画面）
+    this.pipManager.setAutoStart(pipPath);
+    if (pipPath) {
       this.cameraKeptAlive = true;
       // ★ 先申请长时任务再拉小窗：无任务后台秒挂起，小窗冻结/拉起失败
       this.startPipKeepAliveTask();
@@ -1061,7 +1036,6 @@ struct Index {
         this.powerYoloIdleMs, this.powerSensorMs);
     } catch (_) {}
     try { entry.setYoloThreads(this.powerThreads); } catch (_) {}
-    try { entry.setOcrTriggerInterval(this.powerOcrMs); } catch (_) {}
   }
 
 
@@ -1073,9 +1047,8 @@ struct Index {
     this.powerRenderMs = p[0];
     this.powerYoloMs = p[1];
     this.powerYoloIdleMs = p[2];
-    this.powerOcrMs = p[3];
-    this.powerSensorMs = p[4];
-    this.powerThreads = p[5];
+    this.powerSensorMs = p[3];
+    this.powerThreads = p[4];
     this.applyPowerParams();
     this.persistSettings();
     const presetNames: Resource[] = [$r('app.string.p_saver'), $r('app.string.p_standard'),
@@ -1094,9 +1067,8 @@ struct Index {
     this.powerRenderMs = this.powerCustom[0];
     this.powerYoloMs = this.powerCustom[1];
     this.powerYoloIdleMs = this.powerCustom[2];
-    this.powerOcrMs = this.powerCustom[3];
-    this.powerSensorMs = this.powerCustom[4];
-    this.powerThreads = this.powerCustom[5];
+    this.powerSensorMs = this.powerCustom[3];
+    this.powerThreads = this.powerCustom[4];
     this.applyPowerParams();
     this.persistSettings();
     this.showToast(this.tr($r('app.string.p_switched_to'), this.tr($r('app.string.p_custom'))));
@@ -1187,14 +1159,12 @@ struct Index {
   }
 
   // ═══════════════ 画质增强（USB 与手机前后置通用）═══════════════
-  // 非AI：亮度/锐度/对比度/饱和度四滑条（native OpenCV 实时处理）
-  // AI：QuickSRNet x4 超分 + 降噪/去浊/色彩还原三强度（native 异步合成层）
-  // ★ 画质增强统一应用入口：模式/亮度/锐度/对比度/饱和度/AI 四模块强度 → native
+  // 亮度/锐度/对比度/饱和度四滑条（native OpenCV 实时处理）
+  // ★ 画质增强统一应用入口：模式/亮度/锐度/对比度/饱和度 → native
   private applyUsbEnhanceSettings(): void {
     try {
       entry.setUsbEnhance(this.usbEnhanceMode, this.usbBrightness, this.usbSharpness,
-        this.usbContrast, this.usbSaturation, this.usbSrStrength,
-        this.aiDenoise, this.aiClarity, this.aiColorRestore);
+        this.usbContrast, this.usbSaturation);
     } catch (_) {}
   }
 
@@ -1210,50 +1180,9 @@ struct Index {
     this.showToast(this.tr($r('app.string.i_uw_reset')));
   }
 
-  // ★ SR 模型会话已加载标志：srInit 非幂等（重复调用重建 onnxruntime 会话），
-  //   加载成功后置 true，USB 增强（mode 2）与相册 AI 修复共用同一会话不再重载
-  private srModelReady: boolean = false;
-
-
-  // ★ AI 超分模型确保加载：rawfile 提取到沙箱 + native 加载（QuickSRNetMedium x4）
-  private async ensureSrModel(): Promise<boolean> {
-    if (this.srModelReady) return true;
-    try {
-      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const name = 'quicksrnetmedium.onnx';
-      const dest = `${ctx.filesDir}/${name}`;
-      if (!fs.accessSync(dest)) {
-        const data = await ctx.resourceManager.getRawFileContent(`models/${name}`);
-        const file = fs.openSync(dest, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-        fs.writeSync(file.fd, data.buffer);
-        fs.closeSync(file);
-      }
-      const ok = entry.initSr(dest, this.powerThreads);
-      this.srModelReady = ok;
-      return ok;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  // ★ AI 超分模型加载入口（USB 画质增强 mode 2 专用）：内部复用 ensureSrModel
-  private async initSrModel(mode: number): Promise<boolean> {
-    if (mode !== 2) {
-      return false;
-    }
-    return this.ensureSrModel();
-  }
-
-  // ★ USB 画质增强模式切换（0关/1非AI/2 AI超分）：AI 模式先加载模型，失败降级非AI增强
-  private async onUsbModeChange(mode: number): Promise<void> {
+  // ★ USB 画质增强模式切换（0关/1标准增强）
+  private onUsbModeChange(mode: number): void {
     if (mode === this.usbEnhanceMode) return;
-    if (mode === 2) {
-      const ok = await this.initSrModel(mode);
-      if (!ok) {
-        this.showToast(this.tr($r('app.string.i_sr_fail')));
-        mode = 1;
-      }
-    }
     this.usbEnhanceMode = mode;
     this.applyUsbEnhanceSettings();
     this.persistSettings();
@@ -1273,13 +1202,6 @@ struct Index {
     this.persistSettings();
   }
 
-  // ★ USB 超分融合强度（0~100，100=全超分）：native 立即生效 + 保存
-  private onUsbSrStrengthChange(v: number): void {
-    this.usbSrStrength = Math.round(v);
-    this.applyUsbEnhanceSettings();
-    this.persistSettings();
-  }
-
   // ★ USB 对比度（-50~+50）：native 立即生效 + 保存
   private onUsbContrastChange(v: number): void {
     this.usbContrast = Math.round(v);
@@ -1290,27 +1212,6 @@ struct Index {
   // ★ USB 饱和度（-50~+50）：native 立即生效 + 保存
   private onUsbSaturationChange(v: number): void {
     this.usbSaturation = Math.round(v);
-    this.applyUsbEnhanceSettings();
-    this.persistSettings();
-  }
-
-  // ★ AI 降噪强度（0~100，SR 引导联合双边滤波层）：native 立即生效 + 保存
-  private onAiDenoiseChange(v: number): void {
-    this.aiDenoise = Math.round(v);
-    this.applyUsbEnhanceSettings();
-    this.persistSettings();
-  }
-
-  // ★ AI 水下去浊强度（0~100，暗通道先验去雾层）：native 立即生效 + 保存
-  private onAiClarityChange(v: number): void {
-    this.aiClarity = Math.round(v);
-    this.applyUsbEnhanceSettings();
-    this.persistSettings();
-  }
-
-  // ★ AI 色彩还原强度（0~100，灰世界白平衡层）：native 立即生效 + 保存
-  private onAiColorRestoreChange(v: number): void {
-    this.aiColorRestore = Math.round(v);
     this.applyUsbEnhanceSettings();
     this.persistSettings();
   }
@@ -2600,6 +2501,8 @@ struct Index {
       this.pipWatchdog = -1;
       if (this.pageHidden && this.cameraKeptAlive && !this.pipManager.isStarted()) {
         this.appendUvcLog('pip: watchdog fired, fallback to background release');
+        // ★ 系统没拉起小窗 → 解除自动拉起再走标准释放，防止之后误弹黑窗
+        this.pipManager.setAutoStart(false);
         this.stopForBackground();
       }
     }, 3000);
@@ -2647,6 +2550,8 @@ struct Index {
     setTimeout((): void => {
       if (this.pageHidden && this.cameraKeptAlive) {
         this.appendUvcLog('pip: closed in background, fallback to background release');
+        // ★ 用户在后台关掉小窗 → 解除自动拉起再走标准释放
+        this.pipManager.setAutoStart(false);
         this.stopForBackground();
       }
     }, 600);
@@ -2667,15 +2572,19 @@ struct Index {
       const ok = await this.pipManager.create(ctx, this.xcController,
         (started: boolean): void => { this.handlePipStateChange(started); },
         (paused: boolean): void => { this.handlePipPause(paused); });
-      this.pipReady = ok;
-      if (ok) this.pipManager.setAutoStart(true);
+      // ★ 并发调用被 creating 标志拦截时 ok=false，但控制器已由先到调用创建
+      //   成功——以控制器实际状态为准，避免 pipReady 被后到的 false 覆盖
+      this.pipReady = ok || this.pipManager.isReady();
+      if (this.pipReady) this.pipManager.setAutoStart(true);
     } catch (e) {
       this.pipReady = false;
       this.appendUvcLog(`pip setup failed: ${e}`);
     }
   }
 
-  // ★ 画中画开关（识别设置弹窗）：开 → 创建控制器；关 → 弃用（下次退后台走释放）
+  // ★ 画中画开关（识别设置弹窗）：开 → 创建控制器；关 → 彻底拆除
+  //   （destroy 内部先解除系统自动拉起再销毁控制器——否则退后台时
+  //   系统仍会无视开关自动弹出小窗，表现为"已关闭但画中画仍出现"）
   private togglePip(): void {
     this.pipEnabled = !this.pipEnabled;
     if (this.pipEnabled) {
@@ -2683,7 +2592,9 @@ struct Index {
       this.showToast(this.tr($r('app.string.i_pip_on')));
     } else {
       this.pipReady = false;
-      this.pipManager.stop();
+      this.disarmPipWatchdog();
+      this.stopPipHudLoop();
+      this.pipManager.destroy();
       this.showToast(this.tr($r('app.string.i_pip_off')));
     }
     this.persistSettings();
@@ -2942,7 +2853,9 @@ struct Index {
               this.persistSettings();
             }))
         if (!this.previewReady) {
+          // ★ 首帧未就绪黑遮罩：淡入淡出转场（AGC 转场规范：禁单帧硬切）
           Column().width('100%').height('100%').backgroundColor('#000').justifyContent(FlexAlign.Center).hitTestBehavior(HitTestMode.Transparent)
+            .transition(this.popupFade)
         }
       }
       .width('100%').height('100%').rotate({ angle: this.rotateAngle })
@@ -2985,7 +2898,7 @@ struct Index {
         recBlink: this.recBlink,
         busy: this.switching || this.loading,
         powerMode: this.powerMode,
-        // ★ 画面徽标按增强模式变色区分（0关/1非AI/2 AI）
+        // ★ 画面徽标按增强模式变色区分（0关/1标准增强）
         usbEnhanceMode: this.usbEnhanceMode,
         onCameraSelect: (pos: number): void => { this.selectCamera(pos); },
         // ★ 画面设置胶囊：USB 增强/识别框统一入口
@@ -3103,7 +3016,7 @@ struct Index {
         .transition(this.sheetExitFade)
       }
 
-      // ★ 画面设置弹窗：识别框显示 + USB 增强（亮度/锐度/对比度/饱和度/AI强度）
+      // ★ 画面设置弹窗：识别框显示 + USB 增强（亮度/锐度/对比度/饱和度）
       if (this.pictureSheetVisible) {
         PictureSheet({
           drawBoxesOn: this.drawBoxesOn,
@@ -3112,10 +3025,6 @@ struct Index {
           usbContrast: this.usbContrast,
           usbSaturation: this.usbSaturation,
           usbEnhanceMode: this.usbEnhanceMode,
-          usbSrStrength: this.usbSrStrength,
-          aiDenoise: this.aiDenoise,
-          aiClarity: this.aiClarity,
-          aiColorRestore: this.aiColorRestore,
           onClose: (): void => { this.pictureSheetVisible = false; },
           onDrawBoxesToggle: (): void => { this.toggleDrawBoxes(); },
           onUsbModeChange: (m: number): void => { this.onUsbModeChange(m); },
@@ -3123,11 +3032,7 @@ struct Index {
           onUsbSharpnessChange: (v: number): void => { this.onUsbSharpnessChange(v); },
           onUsbContrastChange: (v: number): void => { this.onUsbContrastChange(v); },
           onUsbSaturationChange: (v: number): void => { this.onUsbSaturationChange(v); },
-          onUsbSrStrengthChange: (v: number): void => { this.onUsbSrStrengthChange(v); },
-          onUsbResetDefaults: (): void => { this.onUsbResetDefaults(); },
-          onAiDenoiseChange: (v: number): void => { this.onAiDenoiseChange(v); },
-          onAiClarityChange: (v: number): void => { this.onAiClarityChange(v); },
-          onAiColorRestoreChange: (v: number): void => { this.onAiColorRestoreChange(v); }
+          onUsbResetDefaults: (): void => { this.onUsbResetDefaults(); }
         })
         .transition(this.sheetExitFade)
       }
@@ -3178,7 +3083,7 @@ struct Index {
         .transition(this.sheetExitFade)
       }
 
-      // ★ 能耗设置弹窗（三档预设 + 六项节奏滑条，改完立即生效并保存）
+      // ★ 能耗设置弹窗（三档预设 + 五项节奏滑条，改完立即生效并保存）
       if (this.powerSheetVisible) {
         PowerSheet({
           powerMode: this.powerMode,
@@ -3186,7 +3091,6 @@ struct Index {
           powerYoloMs: this.powerYoloMs,
           powerYoloIdleMs: this.powerYoloIdleMs,
           powerSensorMs: this.powerSensorMs,
-          powerOcrMs: this.powerOcrMs,
           powerThreads: this.powerThreads,
           onClose: (): void => { this.powerSheetVisible = false; },
           onPresetSelect: (mode: number): void => { this.applyPowerPreset(mode); },
@@ -3201,13 +3105,10 @@ struct Index {
             this.powerYoloIdleMs = v; this.powerCustom[2] = v; this.markPowerCustom(); this.applyPowerParams(); this.persistSettings();
           },
           onSensorMsChange: (v: number): void => {
-            this.powerSensorMs = v; this.powerCustom[4] = v; this.markPowerCustom(); this.applyPowerParams(); this.persistSettings();
-          },
-          onOcrMsChange: (v: number): void => {
-            this.powerOcrMs = v; this.powerCustom[3] = v; this.markPowerCustom(); this.applyPowerParams(); this.persistSettings();
+            this.powerSensorMs = v; this.powerCustom[3] = v; this.markPowerCustom(); this.applyPowerParams(); this.persistSettings();
           },
           onThreadsChange: (v: number): void => {
-            this.powerThreads = v; this.powerCustom[5] = v; this.markPowerCustom(); this.applyPowerParams(); this.persistSettings();
+            this.powerThreads = v; this.powerCustom[4] = v; this.markPowerCustom(); this.applyPowerParams(); this.persistSettings();
           }
         })
         .transition(this.sheetExitFade)

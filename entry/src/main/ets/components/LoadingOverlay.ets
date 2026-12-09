@@ -1,6 +1,8 @@
 // ★ 全屏加载遮罩组件：半透明黑底 + loading 动图（对齐 Android 原版样式）。
 //   由 Index.ets 在模型释放、相机会话建立等耗时阶段盖在页面上；
 //   visible=true 期间 hitTestBehavior(Block) 挡住底层所有交互防误触
+import { curves } from '@kit.ArkUI';
+
 @Component
 // ★ LoadingOverlay：纯展示组件，唯一输入 visible（父组件单向同步）
 export struct LoadingOverlay {
@@ -26,6 +28,8 @@ export struct LoadingOverlay {
       .width('100%').height('100%')
       .alignContent(Alignment.Center)
       .hitTestBehavior(HitTestMode.Block)
+      // ★ 显隐转场：淡入淡出+弹簧曲线（AGC 转场规范：禁单帧硬切）
+      .transition(TransitionEffect.OPACITY.animation({ duration: 250, curve: curves.springCurve(0, 1, 200, 22) }))
     }
   }
 }

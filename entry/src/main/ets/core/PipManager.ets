@@ -94,6 +94,9 @@ export class PipManager {
   private hudNode: PipHudNodeController = new PipHudNodeController(this.hudData);
   // 当前小窗是否处于启动态（stateChange 维护，页面看门狗用）
   private started: boolean = false;
+  // ★ create 进行中标志：onLoad/同意门/开关三个调用点可能并发进入，
+  //   判空在 await 之前 → 双重 PiPWindow.create 同一 XComponent 会引发窗口冲突
+  private creating: boolean = false;
   // 页面回调：小窗启动/停止；播放/暂停被点
   private onState: ((started: boolean) => void) | null = null;
   private onPauseToggle: ((paused: boolean) => void) | null = null;
@@ -113,7 +116,9 @@ export class PipManager {
   async create(ctx: common.UIAbilityContext, xc: XComponentController,
     onState: (started: boolean) => void,
     onPauseToggle: (paused: boolean) => void): Promise<boolean> {
-    if (this.controller !== null) return true;
+    // ★ 并发防护：已在建/已建直接返回（返回值=当前是否就绪，
+    //   并发被拦的调用方拿 false，由先到者成功后统一置位）
+    if (this.controller !== null || this.creating) return this.controller !== null;
     if (!PiPWindow.isPiPEnabled()) {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'create failed: device PiP not enabled');
       return false;
@@ -127,6 +132,7 @@ export class PipManager {
       controlGroups: [PiPWindow.VideoLiveControlGroup.VIDEO_PLAY_PAUSE],
       customUIController: this.hudNode
     };
+    this.creating = true;
     try {
       this.controller = await PiPWindow.create(config);
     } catch (e) {
@@ -134,8 +140,10 @@ export class PipManager {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'PiPWindow.create failed: %{public}d %{public}s',
         err.code, `${err.message}`);
       this.controller = null;
+      this.creating = false;
       return false;
     }
+    this.creating = false;
     const ctrl = this.controller;
     // ★ 生命周期：STARTED 解除页面看门狗；STOPPED/ERROR 上报（页面决定兜底释放）
     ctrl.on('stateChange', (state: PiPWindow.PiPState): void => {
@@ -212,11 +220,15 @@ export class PipManager {
     this.hudData.detCount = detCount;
   }
 
-  // ★ 销毁：注销监听、关小窗、弃控制器（aboutToDisappear 调用）
+  // ★ 销毁：解除系统自动拉起 → 注销监听 → 关小窗 → 弃控制器
+  //   （aboutToDisappear / 画中画开关关闭时调用）
   destroy(): void {
     const ctrl = this.controller;
     this.controller = null;
     if (ctrl === null) return;
+    // ★ 必须先解除 autoStart 再关窗：只 stopPiP 不解除时，
+    //   系统仍会在应用退后台时自动弹出小窗（开关已关但小窗仍出现的根因）
+    try { ctrl.setAutoStartEnabled(false); } catch (_) {}
     try { ctrl.off('stateChange'); } catch (_) {}
     try { ctrl.off('controlEvent'); } catch (_) {}
     ctrl.stopPiP().catch((_e: BusinessError): void => {});

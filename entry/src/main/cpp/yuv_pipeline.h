@@ -2,7 +2,7 @@
 // ║ YuvPipeline —— HmFish 渲染管线核心类声明（yuv_pipeline.h）                    ║
 // ╠═══════════════════════════════════════════════════════════════════════════╣
 // ║ 【文件职责】渲染管线核心头文件：YuvPipeline 类——帧处理/推理/叠加/推流/快照/  ║
-// ║   变焦/位置水印/录像直供/SR 工作线程的全部成员与接口声明；实现在               ║
+// ║   变焦/位置水印/录像直供的全部成员与接口声明；实现在                          ║
 // ║   yuv_pipeline.cpp。napi_init.cpp 持其为全局单例并桥接 ArkTS 调用，         ║
 // ║   uvc_camera.cpp 在 USB 帧回调解码后反调 ProcessExternalRgba 供帧，          ║
 // ║   本头文件是三方共用的接口契约。                                              ║
@@ -17,13 +17,10 @@
 // ║   手机/USB 帧源行为完全一致；最终显示帧固定存放在 rgbaBuf_                    ║
 // ║   （displayWidth_ x displayHeight_，内存序 RGBA）。                          ║
 // ║                                                                              ║
-// ║ 【线程模型】渲染回调线程 + 三个后台工作线程，全部忙时跳过（丢帧不积压）：     ║
+// ║ 【线程模型】渲染回调线程 + 一个后台工作线程，忙时跳过（丢帧不积压）：         ║
 // ║   ① 相机/渲染线程：OnImageArrival / ProcessExternalRgba（事件驱动）         ║
 // ║   ② InferenceLoop：YOLO 异步推理（inferCV_ 条件变量唤醒）                   ║
-// ║   ③ SrWorkerLoop：AI 超分/降噪/去浊只产出"修复层"快照（不接管渲染）         ║
-// ║   ④ FaceWorkerLoop：SCRFD 人脸检测（人脸启用时才入队）                       ║
-// ║   跨线程交接一律"互斥锁 + 快照拷贝"，不长时间锁定共享缓冲；模型推理在         ║
-// ║   libocr.so 自有 worker 中进行（经 OcrBridge.h 桥接）。                      ║
+// ║   跨线程交接一律"互斥锁 + 快照拷贝"，不长时间锁定共享缓冲。                   ║
 // ╚═══════════════════════════════════════════════════════════════════════════╝
 #ifndef YUV_PIPELINE_H
 #define YUV_PIPELINE_H
@@ -55,21 +52,8 @@
 //   x,y,w,h 为框中心与边长，score 为置信度，label 为类别索引（配合 classNames_ 取类名）
 struct DetectItem { float x, y, w, h, score; int label; };
 
-// ★ 人脸识别结果快照（face 工作线程写入，绘制线程/napi 读取）
-struct FaceDrawInfo {
-    int trackId;         // 跨帧跟踪 id（libocr g_tracks 分配，同一张脸持续存在时不变；配色/详情按它认脸）
-    float box[4];       // x1,y1,x2,y2（图像坐标）
-    float score;        // 检测分
-    int gender;         // 0=女 1=男 -1=未知
-    float age;          // -1=未知
-    float beauty;       // 0~100，-1=未知
-    float comp[7];      // 颜值分项（各 0~100，-1=未知）：对称/眼形/眉形/鼻形/嘴形/三庭/眼型
-    float pts[212];     // 106 关键点 x,y（图像坐标）
-    std::chrono::steady_clock::time_point ts;   // 结果时间戳（>1.5s 视为过期丢弃）
-};
-
 // ★ YuvPipeline：渲染管线核心类——相机帧进入后的全部"看"（转换/增强/叠加/推流）
-//   与"算"（YOLO/人脸/SR/OCR 触发）都在此类完成。每次相机会话一个实例，
+//   与"算"（YOLO 触发）都在此类完成。每次相机会话一个实例，
 //   切换前后摄像头/USB 重连/退后台时由 napi 层销毁重建，因此外部设置
 //   （水印/变焦/YOLO 开关/字体等）需在 napi 层做会话级缓存，重建后立即回灌
 class YuvPipeline {
@@ -102,8 +86,8 @@ public:
     bool ConfigureExternal(int width, int height);
     // ★ StartExternal：外部供帧模式下启动工作线程与渲染状态（帧驱动，无需订阅相机回调）
     void StartExternal();
-    // ★ ProcessExternalRgba：USB 帧入口——接收解码后的 RGBA，内部完成变焦→SR 投喂
-    //   →基底渲染→增强→公共尾部；由 uvc_camera.cpp 逐帧回调，必须非阻塞（忙时跳过）
+    // ★ ProcessExternalRgba：USB 帧入口——接收解码后的 RGBA，内部完成变焦→
+    //   基底渲染→增强→公共尾部；由 uvc_camera.cpp 逐帧回调，必须非阻塞（忙时跳过）
     void ProcessExternalRgba(const uint8_t *rgba, int w, int h);
 
     // ───────── 识别结果与帧快照 ─────────
@@ -111,21 +95,13 @@ public:
     // ★ GetLatestResults：返回最近一帧 YOLO 检测结果快照（resultsMutex_ 保护下拷贝，
     //   供绘制/napi 层查询，结果为空时返回空数组）
     std::vector<DetectItem> GetLatestResults();
-    // ★ 懒快照：拍照用，直接拷贝当前帧（含叠加层：框/水印/OCR 框）
+    // ★ 懒快照：拍照用，直接拷贝当前帧（含叠加层：框/水印）
     std::vector<uint8_t> GetLatestRgba();
     // ★ GetFrameSize：返回最终显示帧尺寸（rgbaBuf_ 的 displayWidth_×displayHeight_），
     //   ArkTS 拍照编码/画布绘制依赖此值
     void GetFrameSize(int &w, int &h);
     // ★ GetInferCount：YOLO 累计推理次数（原子计数，HUD 统计用）
     uint64_t GetInferCount() const { return inferCount_.load(); }
-
-    // ★ 干净帧快照（表格识别专用）：GetLatestRgba 含自绘叠加层
-    //   （框/水印/OCR 框），识别会把水印当成文字。本机制请求管线在"叠加绘制前"
-    //   的干净帧点抓一帧，条件变量同步等待（最长 timeoutMs）
-    void RequestCleanSnapshot();
-    // ★ WaitCleanSnapshot：阻塞等待干净帧——业务线程先标记请求，管线线程在
-    //   下一帧 ProcessCommonTail 机会点抓帧并条件变量通知；超时返回 false
-    bool WaitCleanSnapshot(int timeoutMs, std::vector<uint8_t> &out, int &w, int &h);
 
     // ───────── 显示窗口与绘制设置 ─────────
 
@@ -157,9 +133,6 @@ public:
     // ★ 位置水印纵向位置：ratio∈[0.4,1.0]，水印条画在 H*ratio 处（1.0=帧底）
     void SetLocationBottomRatio(float ratio);
 
-    // ★ 人脸识别 HUD 信息（JSON：count/faces[gender,age,beauty,x,y,w,h]），过期结果自动剔除
-    std::string GetFaceInfoJson();
-
     // ★ 录像不中断：AVRecorder 输入 surface 交给 native 直接喂 NV12 帧，
     //   相机/预览/识别全程不重配不中断（对齐 Android 录像架构）
     bool AttachRecordSurface(uint64_t surfaceId, int width, int height);
@@ -175,14 +148,12 @@ private:
     // ★ ProcessFrame：单帧手机相机处理全链：NV21→RGBA→旋转→镜像→变焦→增强，
     //   结果写入 rgbaBuf_，随后进入公共尾部
     void ProcessFrame(OH_ImageNative *image);
-    void ProcessCommonTail();   // OCR 触发→推理→叠加→上屏 的公共尾部
+    void ProcessCommonTail();   // 推理→叠加→上屏 的公共尾部
     // ★ StoreResults：YOLO 推理结果写回（resultsMutex_ 保护拷贝），同时刷新
     //   lastNonEmptyResultsTime_（供"目标丢失"降速与 HUD 提示判断）
     void StoreResults(const std::vector<DetectItem> &items);
     // ★ DrawOverlayOnRgba：在 rgbaBuf_ 上绘制 YOLO 检测框与类别标签（FreeType 中文渲染）
     void DrawOverlayOnRgba();
-    // ★ DrawOcrOverlay：绘制 OCR 文字检测框（最近一次识别结果，青色折线）
-    void DrawOcrOverlay();
     // ★ PushToSurface：把当前 rgbaBuf_ 帧推送到预览窗口（内部处理缩放与格式转换）
     bool PushToSurface();
     // ★ PushPixelsToSurface：把任意 RGBA 缓冲推送到预览窗口（变焦/清屏黑帧路径共用）
@@ -305,86 +276,13 @@ private:
     std::string locationText_;
     float locBottomRatio_ = 1.0f;
 
-    // ───────── 干净帧快照（表格识别） ─────────
+    // ───────── 帧级画质增强 ─────────
 
-    // ★ 干净帧快照（表格识别）：管线线程在 ProcessCommonTail 叠加绘制前抓帧
-    std::atomic<bool> cleanSnapRequested_{false};
-    // ★ 快照交接：cleanSnapMutex_/cleanSnapCv_ 同步"请求→抓帧→通知"，超时由调用方处理
-    std::mutex cleanSnapMutex_;
-    std::condition_variable cleanSnapCv_;
-    std::vector<uint8_t> cleanSnapBuf_;
-    bool cleanSnapReady_ = false;   // cleanSnapMutex_ 保护
-
-    // ───────── AI 画质增强（SR 工作线程，v3 细节层解耦架构） ─────────
-
-    // ★ AI 画质增强异步工作线程（mode 2，v3 细节层解耦架构）：
-    //   相机线程每帧照常渲染基底（全帧率流畅），SR 工作线程只异步产出
-    //   三张"修复层"快照（全部显示分辨率、int8、3 通道、clamp ±96）：
-    //   ① 细节层 delta = SR−双线性（强度滑条 0~220%、±64 软限幅）
-    //   ② 降噪层 = SR 引导联合双边滤波平滑 − 原帧（负向噪声分量）
-    //   ③ 去浊层 = 暗通道先验去雾 + 灰世界白平衡（水下去浊+色彩还原，低频）
-    //   相机帧取最新层按龄衰减合成（max(500,2×推理周期) 内全强度，之后 400ms 淡出）。
-    //   帧率与推理速度彻底解耦（v2"推理期间丢帧"的跳帧/闪烁根因），
-    //   各层新旧 65/35 时域混合，因子自适应带滞回防震荡
-    void SrWorkerLoop();
     // ★ OpenCV5 深度优化版帧级画质增强（全部相机路径每帧调用）：
     //   cv::blur（KleidiCV/carotene NEON HAL + parallel_for_ 线程池）产出
-    //   3x3/5x5 盒滤波后，单趟 parallel_for_ 合并全部逐像素处理——
-    //   AI 修复层合成 + 细锐 + Clarity + 亮度/对比度/饱和度，
-    //   替代旧链路每帧 7~11 趟全帧标量循环
+    //   3x3 盒滤波后，单趟 parallel_for_ 合并全部逐像素处理——
+    //   细锐 + 亮度/对比度/饱和度，替代旧链路多趟全帧标量循环
     void ApplyFrameEnhance(uint8_t *rgba, int W, int H);
-    // ★ SR 工作线程的启停/交接/缓冲集（含义与推理线程同构）：
-    //   srBusy_ 入队置真、产出后置假；srInPending_ 为相机线程缩放后的小图
-    std::thread srThread_;
-    std::mutex srMutex_;
-    std::condition_variable srCv_;
-    std::atomic<bool> srRunning_{false};
-    std::atomic<bool> srBusy_{false};      // 入队后置 true，工作线程产出修复层后置 false
-    bool srPending_ = false;               // srMutex_ 保护
-    std::vector<uint8_t> srInPending_;     // 相机线程 → 工作线程（缩放后小图）
-    std::vector<uint8_t> srWorkIn_;        // 工作线程私有
-    int srInW_ = 0, srInH_ = 0;            // pending 输入尺寸
-    // ★ SR 工作线程的各级中间缓冲（放大/缩放/打包/微缩，命名与管线算法一一对应）
-    std::vector<uint8_t> srOutBuf_;        // SR 输出（inW*scale x inH*scale）
-    std::vector<uint8_t> srUpBuf_;         // 低分辨率网格的双线性放大（与 SR 输出同尺寸，细节增量基线）
-    std::vector<uint8_t> srDetailBuf_;     // SR 输出缩放到显示尺寸
-    std::vector<uint8_t> srUpScaledBuf_;   // 双线性基线缩放到显示尺寸
-    std::vector<uint8_t> srGuideBuf_;      // SR 输出降回网格尺寸（降噪联合双边滤波的"无噪引导图"）
-    std::vector<uint8_t> srPackBuf_;       // 降噪层打包缓冲（网格尺寸，delta+128 塞进 RGBA 经 libyuv 放大）
-    std::vector<uint8_t> srTinyBuf_;       // 去浊估计微缩图（长边 128）
-    std::vector<uint8_t> srLayerTmp_;      // 修复层放大临时（显示尺寸 RGBA）
-    // ★ 修复层快照（srDeltaMutex_ 保护；SR 工作线程写，相机线程读合成）
-    std::mutex srDeltaMutex_;
-    std::vector<int8_t> srDeltaBuf_;       // ① 细节增量层（显示尺寸，clamp ±96）
-    std::vector<int8_t> srNoiseBuf_;       // ② 降噪层（网格平滑−原帧，显示尺寸，clamp ±96）
-    std::vector<int8_t> srClarityBuf_;     // ③ 去浊+色彩还原层（低频校正，显示尺寸，clamp ±96）
-    int srDeltaW_ = 0, srDeltaH_ = 0;
-    int srDeltaCycleMs_ = 0;               // 最近一次 SR 推理耗时（龄衰减窗口参考）
-    std::chrono::steady_clock::time_point srDeltaTime_{};   // 修复层产出时刻
-    std::atomic<bool> srDeltaValid_{false};
-
-    // ───────── 人脸识别（face 工作线程） ─────────
-
-    // ★ 人脸识别异步工作线程（对齐 SrWorker 模式：相机线程只拷贝入队，
-    //   SCRFD + 106 点 + 性别年龄推理在工作线程执行，结果快照供绘制与 napi HUD）
-    void FaceWorkerLoop();
-    // ★ DrawFaceOverlay：在 rgbaBuf_ 上绘制人脸 106 点连线框（用快照结果，过期自动跳过）
-    void DrawFaceOverlay();
-    // ★ face 工作线程的启停/交接/缓冲集（结构与推理线程、SR 线程同构）
-    std::thread faceThread_;
-    std::mutex faceMutex_;
-    std::condition_variable faceCv_;
-    std::atomic<bool> faceRunning_{false};
-    std::atomic<bool> faceBusy_{false};    // 入队后置 true，工作线程处理完置 false
-    bool facePending_ = false;             // faceMutex_ 保护
-    std::vector<uint8_t> faceInPending_;   // 相机线程 → 工作线程
-    int faceInW_ = 0, faceInH_ = 0;
-    std::vector<uint8_t> faceWork_;        // 工作线程私有
-    std::vector<float> faceOutBuf_;        // 工作线程私有（face_detect_rgba 输出，每脸 228 float：[0..7]信息 [8..219]106点 [220..226]分项 [227]trackId）
-    // 结果快照（faceInfoMutex_ 保护）
-    std::mutex faceInfoMutex_;
-    std::vector<FaceDrawInfo> faceResults_;
-    int faceResW_ = 0, faceResH_ = 0;
 };
 
 #endif

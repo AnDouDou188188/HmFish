@@ -19,6 +19,8 @@
  * 触发音效已挪到识别设置（ModelSheet）
  */
 // ★ RecordSheet：记录设置弹窗主体（随时保存/自动录像开关/时长滑条三段）
+import { curves } from '@kit.ArkUI';
+
 @Component
 export struct RecordSheet {
   // ★ 当前状态（Index 持有真值下发）：是否录像中/自动录像开关/自动录像单段时长（秒）
@@ -36,7 +38,7 @@ export struct RecordSheet {
   // ★ 滑条本地缓冲：拖动期间只更新本地值，松手才提交父组件
   @State localDurationSec: number = 10;
 
-  // ★ 入场：时长本地缓冲对齐父状态；延时 30ms 置 appear 触发上滑动画
+  // ★ 入场：时长本地缓冲对齐父状态；延时 30ms 置 appear 触发淡入动画
   aboutToAppear(): void {
     this.localDurationSec = this.recordDurationSec;
     setTimeout(() => { this.appear = true; }, 30);
@@ -48,10 +50,10 @@ export struct RecordSheet {
       Column()
         .width('100%').height('100%')
         .backgroundColor(this.appear ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0)')
-        .animation({ duration: 220, curve: Curve.EaseOut })
+        .animation({ duration: 220, curve: curves.springCurve(0, 1, 200, 22) })
         .onClick(() => this.onClose?.())
 
-      // ── 底部面板容器：translate 620→0 上滑入场，限高 82% ──
+      // ── 底部面板容器：淡入入场（AGC 转场规范：淡入淡出+弹簧曲线，禁位移），限高 82% ──
       Column() {
         Row()
           .width(42).height(4).borderRadius(2)
@@ -152,8 +154,8 @@ export struct RecordSheet {
       .constraintSize({ maxHeight: '82%' })
       .backgroundColor('#16191F')
       .borderRadius({ topLeft: 24, topRight: 24 })
-      .translate({ y: this.appear ? 0 : 620 })
-      .animation({ duration: 280, curve: Curve.EaseOut })
+      .opacity(this.appear ? 1 : 0)
+      .animation({ duration: 280, curve: curves.springCurve(0, 1, 200, 22) })
     }
     .width('100%').height('100%')
   }

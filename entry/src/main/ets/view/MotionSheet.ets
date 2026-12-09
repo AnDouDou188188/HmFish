@@ -17,6 +17,8 @@
  * 样式照抄 ModelSheet（识别设置）：底部弹窗 + 开关行 + 滑条 + 完成按钮
  */
 // ★ MotionSheet：运动设置弹窗主体（总开关 + 灵敏度滑条两段）
+import { curves } from '@kit.ArkUI';
+
 @Component
 export struct MotionSheet {
   // ★ 当前配置（Index 持有真值下发）：运动检测开关/触发灵敏度（0~1，滑条按百分比展示）
@@ -32,7 +34,7 @@ export struct MotionSheet {
   // ★ 滑条本地缓冲：拖动期间只更新本地值（避免 @Prop 实时回写打断拖动），松手才提交父组件
   @State localSensPct: number = 35;
 
-  // ★ 入场：百分比本地缓冲对齐父状态；延时 30ms 置 appear 触发上滑动画
+  // ★ 入场：百分比本地缓冲对齐父状态；延时 30ms 置 appear 触发淡入动画
   aboutToAppear(): void {
     this.localSensPct = this.motionSens * 100;
     setTimeout(() => { this.appear = true; }, 30);
@@ -44,10 +46,10 @@ export struct MotionSheet {
       Column()
         .width('100%').height('100%')
         .backgroundColor(this.appear ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0)')
-        .animation({ duration: 220, curve: Curve.EaseOut })
+        .animation({ duration: 220, curve: curves.springCurve(0, 1, 200, 22) })
         .onClick(() => this.onClose?.())
 
-      // ── 底部面板容器：translate 620→0 上滑入场，限高 82% ──
+      // ── 底部面板容器：淡入入场（AGC 转场规范：淡入淡出+弹簧曲线，禁位移），限高 82% ──
       Column() {
         Row()
           .width(42).height(4).borderRadius(2)
@@ -134,8 +136,8 @@ export struct MotionSheet {
       .constraintSize({ maxHeight: '82%' })
       .backgroundColor('#16191F')
       .borderRadius({ topLeft: 24, topRight: 24 })
-      .translate({ y: this.appear ? 0 : 620 })
-      .animation({ duration: 280, curve: Curve.EaseOut })
+      .opacity(this.appear ? 1 : 0)
+      .animation({ duration: 280, curve: curves.springCurve(0, 1, 200, 22) })
     }
     .width('100%').height('100%')
   }

@@ -12,6 +12,8 @@
 // ║  开关均在页面侧实现，本组件无副作用）                                          ║
 // ╚═══════════════════════════════════════════════════════════════════════════╝
 // ★ 应用更新弹窗：当前版本 / 检查更新 / 自动检查开关 / 新版本入口 / 发布页链接
+import { curves } from '@kit.ArkUI';
+
 @Component
 export struct UpdateSheet {
   // ★ 版本信息：当前版本号 / 最新版本 tag（有新版本时展示）
@@ -42,10 +44,10 @@ export struct UpdateSheet {
       Column()
         .width('100%').height('100%')
         .backgroundColor(this.appear ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0)')
-        .animation({ duration: 220, curve: Curve.EaseOut })
+        .animation({ duration: 220, curve: curves.springCurve(0, 1, 200, 22) })
         .onClick((): void => { this.onClose?.(); })
 
-      // ── 底部面板：上滑入场 ──
+      // ── 底部面板：淡入入场（AGC 转场规范：淡入淡出+弹簧曲线，禁位移） ──
       Column() {
         Row()
           .width(42).height(4).borderRadius(2)
@@ -142,8 +144,8 @@ export struct UpdateSheet {
       .constraintSize({ maxHeight: '70%' })
       .backgroundColor('#16191F')
       .borderRadius({ topLeft: 24, topRight: 24 })
-      .translate({ y: this.appear ? 0 : 620 })
-      .animation({ duration: 280, curve: Curve.EaseOut })
+      .opacity(this.appear ? 1 : 0)
+      .animation({ duration: 280, curve: curves.springCurve(0, 1, 200, 22) })
     }
     .width('100%').height('100%')
   }

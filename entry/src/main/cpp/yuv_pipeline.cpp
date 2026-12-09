@@ -2,25 +2,22 @@
 // ║ YuvPipeline —— HmFish 渲染管线核心实现（yuv_pipeline.cpp）                    ║
 // ╠═══════════════════════════════════════════════════════════════════════════╣
 // ║ 【职责】相机帧进入后的全部"看"与"算"：                                       ║
-// ║   转换（NV21→RGBA/旋转/镜像/数字变焦）→ 画质增强（非AI/AI超分）→             ║
-// ║   叠加绘制（YOLO 框/水印/OCR 框/人脸连线框）→ 推流（预览 surface +           ║
-// ║   录像直供 surface）→ 异步推理调度（YOLO/人脸/SR/运动/水深/OCR）             ║
+// ║   转换（NV21→RGBA/旋转/镜像/数字变焦）→ 画质增强（亮度/锐度/对比度/饱和度）→   ║
+// ║   叠加绘制（YOLO 框/水印）→ 推流（预览 surface +                              ║
+// ║   录像直供 surface）→ 异步推理调度（YOLO/运动/水深）                          ║
 // ║                                                                              ║
 // ║ 【两条帧入口，一个汇合点】                                                   ║
 // ║   A. 手机相机：CameraService → ImageReceiver(CreateReceiver 的 surface)      ║
 // ║      → OnImageArrival(ReadLatestImage) → ProcessFrame(NV21→RGBA→旋转镜像    ║
 // ║      →变焦→增强) → ProcessCommonTail                                        ║
-// ║   B. USB/UVC：libuvc 回调解码出 RGBA → ProcessExternalRgba(变焦→投喂 SR     ║
-// ║      →基底渲染→增强) → ProcessCommonTail                                    ║
+// ║   B. USB/UVC：libuvc 回调解码出 RGBA → ProcessExternalRgba(变焦→            ║
+// ║      基底渲染→增强) → ProcessCommonTail                                     ║
 // ║   ProcessCommonTail 是两条路径的共同尾部（识别触发→叠加绘制→录像/预览推流）， ║
 // ║   保证手机/USB 画面行为完全一致。                                            ║
 // ║                                                                              ║
 // ║ 【线程模型】（全部 busy-skip：忙时丢帧不积压，永远处理最新画面）              ║
 // ║   ① 相机/渲染线程：OnImageArrival 或 ProcessExternalRgba（事件驱动）        ║
 // ║   ② InferenceLoop：YOLO 推理（RequestInference 条件变量唤醒）               ║
-// ║   ③ SrWorkerLoop：AI 超分/降噪/去浊层产出（只产"细节层"，不接管渲染）        ║
-// ║   ④ FaceWorkerLoop：SCRFD 人脸检测（启用时才入队推理）                       ║
-// ║   OCR/表格在 libocr.so 侧自有 worker（ocr_bridge / OcrBridge.h 桥接）        ║
 // ║                                                                              ║
 // ║ 【坐标系约定】                                                               ║
 // ║   rgbaBuf_ = 最终显示帧（displayWidth_×displayHeight_，内存序 RGBA），       ║
@@ -28,7 +25,6 @@
 // ║   width_/height_ = 相机原始输出尺寸（旋转前）；rotation 90/270 时二者互换。  ║
 // ╚═══════════════════════════════════════════════════════════════════════════╝
 #include "yuv_pipeline.h"
-#include "OcrBridge.h"
 #include <hilog/log.h>
 #include <native_buffer/native_buffer.h>
 #include <libyuv/convert.h>
@@ -65,31 +61,13 @@ static std::atomic<bool> g_yolo_enabled(true);
 // ★ 识别框/标签画面显示开关（false 时检测照常，仅不画框和文字）
 static std::atomic<bool> g_draw_boxes(true);
 // ★ USB 画面增强（仅外部供帧路径生效）：
-//   mode 0=关闭 1=非AI增强 2=AI画质增强(显示分辨率超分 v2)
-//   非AI：亮度 -50~+50 / 锐度 0~100（unsharp mask）/ 对比度 -50~+50 /
-//         饱和度 -50~+50 / 固定基线锐化 0.45
-//   AI v2：整条链路在显示分辨率进行（SR 网格 = 显示尺寸/factor，推理像素量
-//         仅为旧版 1/4，细节增量零降采样衰减）：
-//         out = 原图 + 增益×(SR(小图)−双线性(小图))，增益 = 强度滑条 0~220%，
-//         软限幅 ±64 防爆点；精修锐化比非AI档明显强一档（0.75+Clarity 0.50）
+//   mode 0=关闭 1=标准增强（亮度 -50~+50 / 锐度 0~100 unsharp mask /
+//   对比度 -50~+50 / 饱和度 -50~+50 / 固定基线锐化 0.45）
 static std::atomic<int>  g_usb_mode(0);
 static std::atomic<int>  g_usb_brightness(0);
 static std::atomic<int>  g_usb_contrast(0);
 static std::atomic<int>  g_usb_saturation(0);
 static std::atomic<int>  g_usb_sharpness(0);
-static std::atomic<int>  g_usb_sr_strength(100);
-// ★ AI 附加修复模块（mode 2 下与超分并行，同一工作线程产出修复层）：
-//   降噪 = SR 引导联合双边滤波；去浊 = 暗通道先验去雾；色彩还原 = 灰世界白平衡
-static std::atomic<int>  g_ai_denoise(50);
-static std::atomic<int>  g_ai_clarity(50);
-static std::atomic<int>  g_ai_color(60);
-// ★ 人脸识别画面总开关（SCRFD 检测 + 106 点连线框 + 性别年龄颜值标注 + HUD）
-static std::atomic<bool> g_face_enabled(false);
-// ★ AI v2：SR 网格 = 显示尺寸/factor（2/4/8 三档，倍增梯子）。
-//   f=2 质量最高（SR 看到真实半分辨率细节）；f=4 与 SR 倍率(4) 对齐时
-//   SR 输出与显示 1:1 像素对齐零重采样；f=8 兜底最快。
-//   按实测推理耗时自适应：>500ms 升档保流畅，<200ms 降档保质量
-static std::atomic<int>  g_sr_factor(2);
 
 // ───────── 运动 & 水深 ─────────
 // ★ 帧分析公共底座：降采样到 160×120 灰度图 + 平均 RGB + 水体特征像素计数。
@@ -349,14 +327,14 @@ extern "C" {
         g_draw_boxes.store(enabled);
         OH_LOG_INFO(LOG_APP, "[yolo] drawBoxes=%{public}d", (int)enabled);
     }
-    // ★ 画质增强模式 0~2：0 关 / 1 非AI(亮度+锐度+对比度+饱和度) /
-    //   2 AI增强(超分细节 + AI降噪 + 水下去浊 + 色彩还原 + 精修锐化)；
-    //   全部相机（USB/手机前后置）生效；切换 AI 模式时重置自适应输入宽度
+    // ★ 画质增强模式 0~1：0 关 / 1 标准(亮度+锐度+对比度+饱和度)；
+    //   全部相机（USB/手机前后置）生效
     void SetUsbEnhance(int mode, int brightness, int sharpness,
                        int contrast, int saturation, int strength,
                        int denoise, int clarity, int color) {
+        (void)strength; (void)denoise; (void)clarity; (void)color;
         if (mode < 0) mode = 0;
-        if (mode > 2) mode = 2;
+        if (mode > 1) mode = 1;
         if (brightness < -50) brightness = -50;
         if (brightness > 50) brightness = 50;
         if (sharpness < 0) sharpness = 0;
@@ -365,40 +343,16 @@ extern "C" {
         if (contrast > 50) contrast = 50;
         if (saturation < -50) saturation = -50;
         if (saturation > 50) saturation = 50;
-        if (strength < 0) strength = 0;
-        if (strength > 100) strength = 100;
-        if (denoise < 0) denoise = 0;
-        if (denoise > 100) denoise = 100;
-        if (clarity < 0) clarity = 0;
-        if (clarity > 100) clarity = 100;
-        if (color < 0) color = 0;
-        if (color > 100) color = 100;
-        const int prevMode = g_usb_mode.load();
         g_usb_mode.store(mode);
         g_usb_brightness.store(brightness);
         g_usb_sharpness.store(sharpness);
         g_usb_contrast.store(contrast);
         g_usb_saturation.store(saturation);
-        g_usb_sr_strength.store(strength);
-        g_ai_denoise.store(denoise);
-        g_ai_clarity.store(clarity);
-        g_ai_color.store(color);
-        // 切换/进入 AI 模式 → 重置自适应因子到最高质量档（随后按推理耗时自适应）
-        if (mode != prevMode && mode == 2) {
-            g_sr_factor.store(2);
-        }
         OH_LOG_INFO(LOG_APP, "[usb] enhance mode=%{public}d bright=%{public}d sharp=%{public}d "
-                    "contrast=%{public}d saturation=%{public}d srStrength=%{public}d "
-                    "denoise=%{public}d clarity=%{public}d color=%{public}d",
-                    mode, brightness, sharpness, contrast, saturation, strength,
-                    denoise, clarity, color);
+                    "contrast=%{public}d saturation=%{public}d",
+                    mode, brightness, sharpness, contrast, saturation);
     }
 
-    // ★ 人脸识别开关：关闭时工作线程不再入队，已画结果 1.5s 过期自动消失
-    void SetFaceEnabled(bool enabled) {
-        g_face_enabled.store(enabled);
-        OH_LOG_INFO(LOG_APP, "[face] enabled=%{public}d", (int)enabled);
-    }
 
     void SetMotionEnabled(bool enabled) {
         g_motion_enabled.store(enabled);
@@ -531,13 +485,13 @@ bool YuvPipeline::CreateReceiver(int width, int height, std::string &outSurfaceI
     return true;
 }
 
-// ★ 启动管线（手机相机路径）：注册帧到达回调、拉起 YOLO 推理线程与人脸工作线程。
+// ★ 启动管线（手机相机路径）：注册帧到达回调、拉起 YOLO 推理线程。
 //   幂等：无 receiver 或已在运行则直接返回
 void YuvPipeline::Start() {
     if (!receiver_ || running_) return;
     gActivePipeline = this;
     // ★ 防冲突：限制本库 OpenCV parallel_for_ 线程池（默认=全部核心），
-    //   避免帧增强/SR 并行条带与 ORT 推理线程（YOLO/人脸/OCR）总和超额抢占 CPU
+    //   避免帧增强并行条带与推理线程总额超额抢占 CPU
     cv::setNumThreads(4);
 
     OH_ImageReceiverNative_On(receiver_, [](OH_ImageReceiverNative *) {
@@ -548,40 +502,16 @@ void YuvPipeline::Start() {
     inferRunning_.store(true);
     inferThread_ = std::thread(&YuvPipeline::InferenceLoop, this);
 
-    // ★ 人脸识别工作线程（启用时才真正入队推理，平时在条件变量上休眠）
-    faceBusy_.store(false);
-    faceRunning_.store(true);
-    faceThread_ = std::thread(&YuvPipeline::FaceWorkerLoop, this);
 
     OH_LOG_INFO(LOG_APP, "Pipeline started (async inference)");
 }
 
 // ★ 停止管线并全量释放（Stop 后可 Start 复用）。
-//   关停顺序有讲究：先 join 各工作线程（SR → 人脸 → YOLO，均先置 false 再 notify），
+//   关停顺序有讲究：先 join YOLO 工作线程（先置 false 再 notify），
 //   再注销相机回调，最后清空两个输出 surface（预览+录像）并释放 ImageReceiver。
 //   注：callbackMutex_ 由调用方（NAPI 层）持有，保证清资源期间无并发帧处理
 void YuvPipeline::Stop() {
     running_ = false;
-
-    // ★ 先停 SR 工作线程（可能在长推理中，join 等它退出）
-    srRunning_.store(false);
-    srCv_.notify_all();
-    if (srThread_.joinable()) {
-        srThread_.join();
-    }
-    srBusy_.store(false);
-
-    // ★ 停人脸工作线程
-    faceRunning_.store(false);
-    faceCv_.notify_all();
-    if (faceThread_.joinable()) {
-        faceThread_.join();
-    }
-    faceBusy_.store(false);
-    {
-        std::lock_guard<std::mutex> lock(faceInfoMutex_);
-        faceResults_.clear();
-    }
 
     inferRunning_.store(false);
     inferCV_.notify_all();
@@ -636,7 +566,7 @@ void YuvPipeline::SetClassNames(const std::vector<std::string> &names) {
     classNames_ = names;
 }
 
-// ★ 加载中文字体（.ttf，FreeType）：供水印/标签/OCR 框文字的中文渲染。
+// ★ 加载中文字体（.ttf，FreeType）：供水印/标签文字的中文渲染。
 //   可变字体（Multiple Masters）时取第一个命名样式的坐标复位为默认字重，
 //   防止可变轴停在渲染过程中被拨动的极端值上
 void YuvPipeline::LoadFont(const std::string &path) {
@@ -761,33 +691,6 @@ std::vector<DetectItem> YuvPipeline::GetLatestResults() {
 std::vector<uint8_t> YuvPipeline::GetLatestRgba() {
     std::lock_guard<std::mutex> lock(callbackMutex_);
     return rgbaBuf_;
-}
-
-// ★ 干净快照（无叠加水印/识别框的原帧）请求-等待对（拍照用）：
-//   Request 置位请求并作废旧帧 → 下一帧渲染在叠加前拷贝 cleanSnapBuf_ →
-//   Wait 条件变量阻塞等新帧（超时兜底），保证拍到的永远是"裸画面"
-void YuvPipeline::RequestCleanSnapshot() {
-    {
-        // 清掉上一次未消费的旧帧，防止等待方拿到过期画面
-        std::lock_guard<std::mutex> lock(cleanSnapMutex_);
-        cleanSnapReady_ = false;
-    }
-    cleanSnapRequested_.store(true);
-}
-
-// ★ 等待干净快照就绪（超时返回 false）；宽高随快照一并输出
-bool YuvPipeline::WaitCleanSnapshot(int timeoutMs, std::vector<uint8_t> &out,
-                                    int &w, int &h) {
-    std::unique_lock<std::mutex> lock(cleanSnapMutex_);
-    if (!cleanSnapCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
-                               [this] { return cleanSnapReady_; })) {
-        return false;
-    }
-    out = cleanSnapBuf_;
-    cleanSnapReady_ = false;
-    w = displayWidth_;
-    h = displayHeight_;
-    return !out.empty();
 }
 
 // ★ 返回当前显示帧尺寸（旋转后的最终输出宽高）
@@ -918,7 +821,7 @@ void YuvPipeline::ProcessFrame(OH_ImageNative *image) {
     //   前摄 getZoomRatioRange=[1,1] 无硬件变焦，ETS 走 entry.setUvcZoom 设
     //   zoomScale_，但此前只有 USB 供帧路径读取它，手机路径帧从不过裁剪
     //   → 滑条动画面不变焦。裁剪放在旋转/镜像之后（裁的是用户所见方向），
-    //   裁完双线性回放大到显示尺寸；人脸/YOLO/OCR 均在变焦后的帧上采样，
+    //   裁完双线性回放大到显示尺寸；YOLO 在变焦后的帧上采样，
     //   叠加坐标与画面天然对齐
     const float zoom = zoomScale_.load();
     if (zoom > 1.001f) {
@@ -934,75 +837,18 @@ void YuvPipeline::ProcessFrame(OH_ImageNative *image) {
         memcpy(rgbaBuf_.data(), tempBuf_.data(), (size_t)W * H * 4);
     }
 
-    // ★ 画质增强（手机前后置同款链路，v3 解耦架构，与 USB 路径行为一致）：
-    //   AI 模式投喂网格到 SR 工作线程（忙时跳过，不阻塞），修复层照常合成；
-    //   非AI模式只做基线锐化；用户滑条链（亮度/锐度/对比度/饱和度）最后统一叠加
-    {
-        const int enhMode = g_usb_mode.load();
-        const bool aiOn = enhMode == 2 && ocr_bridge::srIsReady() &&
-            (g_usb_sr_strength.load() > 0 || g_ai_denoise.load() > 0 ||
-             g_ai_clarity.load() > 0 || g_ai_color.load() > 0);
-        if (aiOn) {
-            const int W = displayWidth_, H = displayHeight_;
-            if (W > 0 && H > 0 && !srBusy_.load()) {
-                int f = g_sr_factor.load();
-                if (f < 2) f = 2;
-                if (f > 8) f = 8;
-                int inW = (W / f) & ~1;
-                int inH = (H / f) & ~1;
-                if (inW < 32) inW = 32;
-                if (inH < 32) inH = 32;
-                {
-                    std::lock_guard<std::mutex> lk(srMutex_);
-                    srInPending_.resize((size_t)inW * inH * 4);
-                    libyuv::ARGBScale(rgbaBuf_.data(), (size_t)W * 4, W, H,
-                                      srInPending_.data(), (size_t)inW * 4, inW, inH,
-                                      libyuv::kFilterBox);
-                    srInW_ = inW; srInH_ = inH;
-                    srPending_ = true;
-                }
-                srBusy_.store(true);
-                srCv_.notify_all();
-            }
-        }
-        // ★ OpenCV5 深度优化：全部逐像素增强合并单趟并行 pass
-        //   （替代旧链路每帧 7~11 趟全帧标量循环 → 2 趟 HAL 滤波 + 1 趟并行合成）
-        ApplyFrameEnhance(rgbaBuf_.data(), displayWidth_, displayHeight_);
-    }
+    // ★ 画质增强（手机前后置同款链路，与 USB 路径行为一致）：
+    //   用户滑条链（亮度/锐度/对比度/饱和度）统一增强
+    ApplyFrameEnhance(rgbaBuf_.data(), displayWidth_, displayHeight_);
 
     ProcessCommonTail();
 }
 
 // ★ 两条供帧路径的共同尾部（手机/USB 行为一致性的锚点）：
-//   ① OCR 触发（叠加绘制前的干净帧）→ ② 表格干净快照 → ③ 人脸入队 →
-//   ④ 运动检测（隔帧）→ ⑤ 水深采样（可配间隔）→ ⑥ YOLO 按有目标/空闲两档
-//   间隔投喂 → ⑦ 叠加绘制（YOLO 框→OCR 框→人脸连线框）→ ⑧ 录像推流（含
-//   叠加内容，用户要求）→ ⑨ 预览推流
+//   ① 运动检测（隔帧）→ ② 水深采样（可配间隔）→ ③ YOLO 按有目标/空闲两档
+//   间隔投喂 → ④ 叠加绘制（YOLO 框）→ ⑤ 录像推流（含叠加内容，用户要求）→
+//   ⑥ 预览推流
 void YuvPipeline::ProcessCommonTail() {
-    // OCR：在绘制任何叠加内容（YOLO 框/标签、时间戳水印）之前，
-    // 用干净的相机帧触发识别，避免把自绘水印识别成文字
-    ocr_bridge::maybeTrigger(rgbaBuf_.data(), displayWidth_, displayHeight_);
-
-    // ★ 表格识别干净帧抓取点：与 OCR 触发同点（叠加绘制前），
-    //   请求方（napi recognizeTable）在条件变量上同步等待
-    if (cleanSnapRequested_.exchange(false)) {
-        std::lock_guard<std::mutex> lock(cleanSnapMutex_);
-        cleanSnapBuf_ = rgbaBuf_;
-        cleanSnapReady_ = true;
-        cleanSnapCv_.notify_all();
-    }
-
-    // ★ 人脸识别触发：干净帧入队，worker 忙时跳过本帧不积压（对齐 SR 模式）
-    if (g_face_enabled.load() && !faceBusy_.load() && ocr_bridge::faceIsReady()) {
-        std::lock_guard<std::mutex> lock(faceMutex_);
-        faceInPending_ = rgbaBuf_;
-        faceInW_ = displayWidth_;
-        faceInH_ = displayHeight_;
-        facePending_ = true;
-        faceBusy_.store(true);
-        faceCv_.notify_all();
-    }
-
     static int s_motion_tick = 0;
     if ((++s_motion_tick & 1) == 0) {
         update_motion_level(rgbaBuf_.data(), displayWidth_, displayHeight_);
@@ -1040,9 +886,6 @@ void YuvPipeline::ProcessCommonTail() {
     }
 
     DrawOverlayOnRgba();
-    DrawOcrOverlay();
-    // ★ 人脸 106 关键点连线框 + 性别年龄颜值标注（画在 OCR 叠加之后）
-    DrawFaceOverlay();
 
     // ★ 用户要求：录像画面必须包含时间水印、识别框等叠加内容——
     //   推流挪到叠加绘制之后（此前推的是干净帧）。BGRAToARGB 通道修正
@@ -1054,7 +897,7 @@ void YuvPipeline::ProcessCommonTail() {
 }
 
 // ★ 相机输出分辨率变更（切档位/切镜头）：重配缓冲、保留旋转角、清空过期的
-//   YOLO/人脸坐标、同步预览 surface geometry
+//   YOLO 坐标、同步预览 surface geometry
 bool YuvPipeline::UpdateFrameSize(int width, int height) {
     if (width <= 0 || height <= 0) return false;
     if (width == width_ && height == height_) return true;
@@ -1069,11 +912,6 @@ bool YuvPipeline::UpdateFrameSize(int width, int height) {
     {
         std::lock_guard<std::mutex> lock(resultsMutex_);
         latestResults_.clear();
-    }
-    // ★ 分辨率变化 → 旧人脸坐标失效，清空结果快照
-    {
-        std::lock_guard<std::mutex> lock(faceInfoMutex_);
-        faceResults_.clear();
     }
 
     // ★ 尺寸变化后同步预览 surface 的 buffer geometry（同 ConfigureExternal）
@@ -1101,11 +939,6 @@ bool YuvPipeline::ConfigureExternal(int width, int height) {
         std::lock_guard<std::mutex> lock(resultsMutex_);
         latestResults_.clear();
     }
-    // ★ 分辨率变化 → 旧人脸坐标失效，清空结果快照
-    {
-        std::lock_guard<std::mutex> lock(faceInfoMutex_);
-        faceResults_.clear();
-    }
     // ★ 尺寸变化后同步预览 surface 的 buffer geometry，
     //   否则 PushPixelsToSurface 按旧 buffer 尺寸 CenterCrop（16:9 被裁掉 2/3 宽度）
     {
@@ -1118,7 +951,7 @@ bool YuvPipeline::ConfigureExternal(int width, int height) {
     return true;
 }
 
-// ★ 启动管线（USB/UVC 路径）：拉起 YOLO 推理 + SR 工作线程 + 人脸工作线程。
+// ★ 启动管线（USB/UVC 路径）：拉起 YOLO 推理线程。
 //   帧由 libuvc 回调经 NAPI 调 ProcessExternalRgba 进入，无 ImageReceiver
 void YuvPipeline::StartExternal() {
     if (running_) return;
@@ -1129,16 +962,6 @@ void YuvPipeline::StartExternal() {
 
     inferRunning_.store(true);
     inferThread_ = std::thread(&YuvPipeline::InferenceLoop, this);
-
-    // ★ AI 超分工作线程（USB 画质增强 mode 2/3；无任务时在条件变量上休眠）
-    srBusy_.store(false);
-    srRunning_.store(true);
-    srThread_ = std::thread(&YuvPipeline::SrWorkerLoop, this);
-
-    // ★ 人脸识别工作线程（启用时才真正入队推理，平时在条件变量上休眠）
-    faceBusy_.store(false);
-    faceRunning_.store(true);
-    faceThread_ = std::thread(&YuvPipeline::FaceWorkerLoop, this);
 
     OH_LOG_INFO(LOG_APP, "Pipeline started (external/UVC mode, async inference)");
 }
@@ -1166,328 +989,10 @@ void YuvPipeline::SetLocationBottomRatio(float ratio) {
     locBottomRatio_ = ratio;
 }
 
-// ★ AI 画质增强工作线程（v3，细节层异步产出）：
-//   等待 pending → SR 推理 → delta = SR(小图) − 双线性(小图)（对齐到显示尺寸）
-//   → 与旧层 65/35 时域混合 → 发布细节层快照 → 复位 busy。
-//   ★ v3 关键：工作线程只产出"细节层"，不再接管渲染——相机线程每帧
-//     "基底 + 最新细节层"合成上屏，帧率与推理速度解耦（全帧率流畅不跳帧）；
-//     因子自适应带滞回（3 连慢升档/3 连快降档 + 180~500ms 死区），
-//     防止阈值附近来回震荡导致细节强度周期性跳变（闪烁）
-void YuvPipeline::SrWorkerLoop() {
-    int slowCnt = 0, fastCnt = 0;
-    while (true) {
-        std::unique_lock<std::mutex> lk(srMutex_);
-        srCv_.wait(lk, [this] { return srPending_ || !srRunning_.load(); });
-        if (!srRunning_.load()) break;
-        if (!srPending_) continue;
-        std::swap(srWorkIn_, srInPending_);
-        const int inW = srInW_, inH = srInH_;
-        srPending_ = false;
-        lk.unlock();
-
-        auto t0 = std::chrono::steady_clock::now();
-        // ★ 倍率由模型运行时探测（x2/x3/x4），不再固定 x4
-        const int scale = ocr_bridge::srScale();
-        if (scale < 2) {
-            OH_LOG_WARN(LOG_APP, "[sr] scale not detected, keep plain frames");
-            srBusy_.store(false);
-            continue;
-        }
-        srOutBuf_.resize((size_t)inW * scale * inH * scale * 4);
-        const bool ok = ocr_bridge::srUpscale(srWorkIn_.data(), inW, inH,
-                                              srOutBuf_.data(), inW * scale, inH * scale);
-        if (!ok) {
-            OH_LOG_WARN(LOG_APP, "[sr] upscale failed, keep plain frames until ready");
-            srBusy_.store(false);
-            continue;
-        }
-        const int64_t inferMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        // ★ 倍增梯子自适应（2/4/8）+ 滞回：3 连慢(>500ms)升档保流畅、
-        //   3 连快(<180ms)降档保质量，180~500ms 死区内不动 → 无震荡
-        {
-            int f = g_sr_factor.load();
-            if (inferMs > 500) {
-                if (++slowCnt >= 3 && f < 8) {
-                    g_sr_factor.store(f * 2);
-                    slowCnt = 0; fastCnt = 0;
-                    OH_LOG_INFO(LOG_APP, "[sr] slow(%{public}lldms) factor=%{public}d",
-                                (long long)inferMs, f * 2);
-                }
-            } else {
-                slowCnt = 0;
-            }
-            if (inferMs < 180) {
-                if (++fastCnt >= 3 && f > 2) {
-                    g_sr_factor.store(f / 2);
-                    fastCnt = 0; slowCnt = 0;
-                    OH_LOG_INFO(LOG_APP, "[sr] fast(%{public}lldms) factor=%{public}d",
-                                (long long)inferMs, f / 2);
-                }
-            } else {
-                fastCnt = 0;
-            }
-        }
-
-        const int srW = inW * scale, srH = inH * scale;
-        // ★ 同一低分辨率网格的双线性放大：细节增量的"普通放大"基线。
-        //   delta = SR − bilinear 恰为模型学到的"超出插值的高频细节"
-        srUpBuf_.resize((size_t)srW * srH * 4);
-        libyuv::ARGBScale(srWorkIn_.data(), (size_t)inW * 4, inW, inH,
-                          srUpBuf_.data(), (size_t)srW * 4, srW, srH,
-                          libyuv::kFilterBilinear);
-
-        const int W = displayWidth_, H = displayHeight_;
-        if (W > 0 && H > 0) {
-            // 对齐到显示尺寸（factor 与 SR 倍率对齐时零重采样）
-            const uint8_t *srF = nullptr;
-            const uint8_t *upF = nullptr;
-            if (srW == W && srH == H) {
-                srF = srOutBuf_.data();
-                upF = srUpBuf_.data();
-            } else {
-                srDetailBuf_.resize((size_t)W * H * 4);
-                srUpScaledBuf_.resize((size_t)W * H * 4);
-                libyuv::ARGBScale(srOutBuf_.data(), (size_t)srW * 4, srW, srH,
-                                  srDetailBuf_.data(), (size_t)W * 4, W, H,
-                                  libyuv::kFilterBilinear);
-                libyuv::ARGBScale(srUpBuf_.data(), (size_t)srW * 4, srW, srH,
-                                  srUpScaledBuf_.data(), (size_t)W * 4, W, H,
-                                  libyuv::kFilterBilinear);
-                srF = srDetailBuf_.data();
-                upF = srUpScaledBuf_.data();
-            }
-            // ★ 发布细节层（v3 核心）：delta 每通道 clamp ±96；
-            //   与旧层 65/35 时域混合，抑制 SR 更新间的层间抖动（闪烁）
-            {
-                std::lock_guard<std::mutex> dlk(srDeltaMutex_);
-                const size_t n = (size_t)W * H;
-                const bool blend = srDeltaValid_.load() && srDeltaW_ == W &&
-                                   srDeltaH_ == H && srDeltaBuf_.size() == n * 3;
-                if (!blend) srDeltaBuf_.assign(n * 3, 0);
-                int8_t *dst = srDeltaBuf_.data();
-                // ★ OpenCV5 parallel_for_ 行条带并行（原单线程全帧标量循环）
-                cv::parallel_for_(cv::Range(0, H), [&](const cv::Range &r) {
-                    const uint8_t *sf = srF + (size_t)r.start * W * 4;
-                    const uint8_t *uf = upF + (size_t)r.start * W * 4;
-                    int8_t *dd = dst + (size_t)r.start * W * 3;
-                    for (int y = r.start; y < r.end; ++y) {
-                        for (int x = 0; x < W; ++x, sf += 4, uf += 4, dd += 3) {
-                            for (int c = 0; c < 3; ++c) {
-                                int dv = (int)sf[c] - (int)uf[c];
-                                if (dv > 96) dv = 96;
-                                else if (dv < -96) dv = -96;
-                                if (blend) dv = (dv * 65 + (int)dd[c] * 35) / 100;
-                                dd[c] = (int8_t)dv;
-                            }
-                        }
-                    }
-                }, 64);
-                srDeltaW_ = W;
-                srDeltaH_ = H;
-                srDeltaCycleMs_ = (int)inferMs;
-                srDeltaTime_ = std::chrono::steady_clock::now();
-                srDeltaValid_.store(true);
-            }
-
-            // ── ② AI 降噪层：SR 输出（无噪）降回网格尺寸作"引导图"，原帧在
-            //    其引导下做 5x5 联合双边滤波 → 平均掉传感器噪点、保留真实
-            //    边缘纹理（引导图跨边缘时值域权重归零，边缘不糊）
-            srGuideBuf_.resize((size_t)inW * inH * 4);
-            libyuv::ARGBScale(srOutBuf_.data(), (size_t)srW * 4, srW, srH,
-                              srGuideBuf_.data(), (size_t)inW * 4, inW, inH,
-                              libyuv::kFilterBilinear);
-            srPackBuf_.resize((size_t)inW * inH * 4);
-            // ★ OpenCV5 parallel_for_ 行条带并行（原单线程 25 抽头/像素标量循环，
-            //    SR 工作线程内最重的一段；各像素独立，天然可并行）
-            cv::parallel_for_(cv::Range(0, inH), [&](const cv::Range &r) {
-                const uint8_t *gd = srGuideBuf_.data();
-                const uint8_t *bs = srWorkIn_.data();
-                uint8_t *pk = srPackBuf_.data();
-                for (int y = r.start; y < r.end; ++y) {
-                    const int y0 = std::max(0, y - 2), y1 = std::min(inH - 1, y + 2);
-                    for (int x = 0; x < inW; ++x, pk += 4) {
-                        const size_t c0 = (size_t)y * inW + x;
-                        const int g0r = gd[c0 * 4], g0g = gd[c0 * 4 + 1], g0b = gd[c0 * 4 + 2];
-                        const int x0 = std::max(0, x - 2), x1 = std::min(inW - 1, x + 2);
-                        int wsum = 0, sr_ = 0, sg = 0, sb = 0;
-                        for (int yy = y0; yy <= y1; ++yy) {
-                            for (int xx = x0; xx <= x1; ++xx) {
-                                const size_t cc = (size_t)yy * inW + xx;
-                                const int dd = std::abs((int)gd[cc * 4] - g0r) +
-                                               std::abs((int)gd[cc * 4 + 1] - g0g) +
-                                               std::abs((int)gd[cc * 4 + 2] - g0b);
-                                // 值域三角核：引导差异小（同侧平滑区）权重大
-                                const int wgt = dd < 96 ? (96 - dd) : 0;
-                                if (wgt > 0) {
-                                    wsum += wgt;
-                                    sr_ += wgt * bs[cc * 4];
-                                    sg += wgt * bs[cc * 4 + 1];
-                                    sb += wgt * bs[cc * 4 + 2];
-                                }
-                            }
-                        }
-                        for (int c = 0; c < 3; ++c) {
-                            const int b = bs[c0 * 4 + c];
-                            int smooth = b;
-                            if (wsum > 0) {
-                                smooth = (c == 0 ? sr_ : (c == 1 ? sg : sb)) / wsum;
-                            }
-                            // 降噪层 = 平滑 − 原帧（负向噪声分量），+128 打包进 RGBA
-                            const int v = smooth - b + 128;
-                            pk[c] = v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v);
-                        }
-                        pk[3] = 255;
-                    }
-                }
-            }, 32);
-            srLayerTmp_.resize((size_t)W * H * 4);
-            libyuv::ARGBScale(srPackBuf_.data(), (size_t)inW * 4, inW, inH,
-                              srLayerTmp_.data(), (size_t)W * 4, W, H,
-                              libyuv::kFilterBilinear);
-            {
-                std::lock_guard<std::mutex> dlk(srDeltaMutex_);
-                const size_t n = (size_t)W * H;
-                const bool blend = srDeltaValid_.load() && srNoiseBuf_.size() == n * 3;
-                if (!blend) srNoiseBuf_.assign(n * 3, 0);
-                int8_t *dst = srNoiseBuf_.data();
-                const uint8_t *p = srLayerTmp_.data();
-                // ★ OpenCV5 parallel_for_ 行条带并行
-                cv::parallel_for_(cv::Range(0, H), [&](const cv::Range &r) {
-                    const uint8_t *pp = p + (size_t)r.start * W * 4;
-                    int8_t *dd = dst + (size_t)r.start * W * 3;
-                    for (int y = r.start; y < r.end; ++y) {
-                        for (int x = 0; x < W; ++x, pp += 4, dd += 3) {
-                            for (int c = 0; c < 3; ++c) {
-                                int dv = (int)pp[c] - 128;
-                                if (dv > 96) dv = 96;
-                                else if (dv < -96) dv = -96;
-                                if (blend) dv = (dv * 65 + (int)dd[c] * 35) / 100;
-                                dd[c] = (int8_t)dv;
-                            }
-                        }
-                    }
-                }, 64);
-            }
-
-            // ── ③ AI 水下去浊+色彩还原层：微缩图（长边 128）上估计环境光与
-            //    暗通道 → 暗通道先验去雾（去浊）+ 灰世界白平衡（拉回水下
-            //    偏绿/偏蓝的色偏）。纯低频校正，时域天然稳定不闪烁
-            {
-                int tW, tH;
-                if (inW >= inH) { tW = 128; tH = std::max(8, 128 * inH / inW); }
-                else            { tH = 128; tW = std::max(8, 128 * inW / inH); }
-                srTinyBuf_.resize((size_t)tW * tH * 4);
-                libyuv::ARGBScale(srWorkIn_.data(), (size_t)inW * 4, inW, inH,
-                                  srTinyBuf_.data(), (size_t)tW * 4, tW, tH,
-                                  libyuv::kFilterBilinear);
-                const int tn = tW * tH;
-                const uint8_t *tp = srTinyBuf_.data();
-                // 环境光 A_c：亮度前 10% 像素的各通道均值（"水色"本底）
-                std::vector<int> luma(tn);
-                for (int i = 0; i < tn; ++i) {
-                    luma[i] = (tp[i * 4] * 299 + tp[i * 4 + 1] * 587 +
-                               tp[i * 4 + 2] * 114) / 1000;
-                }
-                std::vector<int> sorted(luma);
-                std::nth_element(sorted.begin(), sorted.begin() + tn * 9 / 10, sorted.end());
-                const int lumaTh = sorted[tn * 9 / 10];
-                long ar = 0, ag = 0, ab = 0;
-                int cnt = 0;
-                for (int i = 0; i < tn; ++i) {
-                    if (luma[i] >= lumaTh) {
-                        ++cnt;
-                        ar += tp[i * 4];
-                        ag += tp[i * 4 + 1];
-                        ab += tp[i * 4 + 2];
-                    }
-                }
-                if (cnt > 0 && (ar + ag + ab) > 0) {
-                    const int Ac[3] = { std::max(8, (int)(ar / cnt)),
-                                        std::max(8, (int)(ag / cnt)),
-                                        std::max(8, (int)(ab / cnt)) };
-                    const int aLuma = (Ac[0] + Ac[1] + Ac[2]) / 3;
-                    const int clarity = g_ai_clarity.load();
-                    const int colorS = g_ai_color.load();
-                    srPackBuf_.resize((size_t)tn * 4);
-                    uint8_t *pk = srPackBuf_.data();
-                    for (int y = 0; y < tH; ++y) {
-                        const int y0 = std::max(0, y - 1), y1 = std::min(tH - 1, y + 1);
-                        for (int x = 0; x < tW; ++x, pk += 4) {
-                            const int x0 = std::max(0, x - 1), x1 = std::min(tW - 1, x + 1);
-                            for (int c = 0; c < 3; ++c) {
-                                const int I = tp[((size_t)y * tW + x) * 4 + c];
-                                int inc = 0;
-                                if (clarity > 0) {
-                                    // 暗通道 D_c（3x3 min）→ 透射率 t_c →
-                                    // 去浊 J_c = (I − A(1−t)) / t，ω=0.85，t 下限 0.2
-                                    int mn = 255;
-                                    for (int yy = y0; yy <= y1; ++yy) {
-                                        for (int xx = x0; xx <= x1; ++xx) {
-                                            const int q = tp[((size_t)yy * tW + xx) * 4 + c];
-                                            if (q < mn) mn = q;
-                                        }
-                                    }
-                                    int t255 = 255 - (85 * mn * 255) / (Ac[c] * 100);
-                                    if (t255 < 51) t255 = 51;
-                                    else if (t255 > 255) t255 = 255;
-                                    int J = (I * 255 - Ac[c] * (255 - t255)) / t255;
-                                    if (J < 0) J = 0;
-                                    else if (J > 255) J = 255;
-                                    inc += clarity * (J - I) / 100;
-                                }
-                                if (colorS > 0) {
-                                    // 灰世界白平衡：I × A_luma/A_c（红通道水下衰减最重 → 增益最大）
-                                    int wb = I * aLuma / Ac[c];
-                                    if (wb > 255) wb = 255;
-                                    inc += colorS * (wb - I) / 100;
-                                }
-                                const int v = inc + 128;
-                                pk[c] = v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v);
-                            }
-                            pk[3] = 255;
-                        }
-                    }
-                    libyuv::ARGBScale(srPackBuf_.data(), (size_t)tW * 4, tW, tH,
-                                      srLayerTmp_.data(), (size_t)W * 4, W, H,
-                                      libyuv::kFilterBilinear);
-                    std::lock_guard<std::mutex> dlk(srDeltaMutex_);
-                    const size_t n = (size_t)W * H;
-                    const bool blend = srDeltaValid_.load() && srClarityBuf_.size() == n * 3;
-                    if (!blend) srClarityBuf_.assign(n * 3, 0);
-                    int8_t *dst = srClarityBuf_.data();
-                    const uint8_t *p = srLayerTmp_.data();
-                    // ★ OpenCV5 parallel_for_ 行条带并行
-                    cv::parallel_for_(cv::Range(0, H), [&](const cv::Range &r) {
-                        const uint8_t *pp = p + (size_t)r.start * W * 4;
-                        int8_t *dd = dst + (size_t)r.start * W * 3;
-                        for (int y = r.start; y < r.end; ++y) {
-                            for (int x = 0; x < W; ++x, pp += 4, dd += 3) {
-                                for (int c = 0; c < 3; ++c) {
-                                    int dv = (int)pp[c] - 128;
-                                    if (dv > 96) dv = 96;
-                                    else if (dv < -96) dv = -96;
-                                    if (blend) dv = (dv * 65 + (int)dd[c] * 35) / 100;
-                                    dd[c] = (int8_t)dv;
-                                }
-                            }
-                        }
-                    }, 64);
-                }
-            }
-        }
-        srBusy_.store(false);
-    }
-}
-
-// ★ OpenCV5 深度优化版帧级画质增强（v4，全部相机路径每帧调用）：
-//   旧链路 = 修复层合成 + 细锐 3x3 + Clarity 5x5 + 亮度/对比度/饱和度 + 用户锐度，
-//   每帧最多 11 趟全帧标量循环（无 NEON 无并行）→ 真机实测明显卡顿。
-//   新链路（OpenCV 5.1，KleidiCV/carotene NEON HAL + parallel_for_ 线程池）：
-//   ① cv::blur 两趟盒滤波（HAL NEON + 多核并行，边界 REPLICATE 与旧 clamp 一致）
+// ★ OpenCV5 深度优化版帧级画质增强（全部相机路径每帧调用）：
+//   ① cv::blur 盒滤波（HAL NEON + 多核并行，边界 REPLICATE 与旧 clamp 一致）
 //   ② 单趟 parallel_for_ 合并全部逐像素处理（行条带并行），
-//      一次访存同时做：AI 修复层（细节/降噪/去浊，按龄衰减+增益+软限幅）
-//      + 多尺度 unsharp（3x3 细锐 + 5x5 Clarity，4.12 定标）
+//      一次访存同时做：多尺度 unsharp（3x3 细锐，4.12 定标）
 //      + 对比度/饱和度/亮度（1/256 定标）→ 内存带宽占用降为旧链路 ~1/4
 void YuvPipeline::ApplyFrameEnhance(uint8_t *rgba, int W, int H) {
     const int mode = g_usb_mode.load();
@@ -1499,94 +1004,33 @@ void YuvPipeline::ApplyFrameEnhance(uint8_t *rgba, int W, int H) {
     const int sharp = g_usb_sharpness.load();
     const bool anyBcs = (bright != 0 || contrast != 0 || saturation != 0);
 
-    // ── AI 修复层增益快照（含龄衰减；有层时持锁跑合成，与旧版一致）──
-    const bool aiOn = mode == 2 && ocr_bridge::srIsReady() &&
-        (g_usb_sr_strength.load() > 0 || g_ai_denoise.load() > 0 ||
-         g_ai_clarity.load() > 0 || g_ai_color.load() > 0);
-    int gainD = 0, gainN = 0, gainC = 0;
-    const int8_t *dl = nullptr, *nl = nullptr, *cl = nullptr;
-    const size_t nPix = (size_t)W * H;
-    std::unique_lock<std::mutex> layerLk(srDeltaMutex_, std::defer_lock);
-    if (aiOn) {
-        layerLk.lock();
-        if (srDeltaValid_.load() && srDeltaW_ == W && srDeltaH_ == H &&
-            srDeltaBuf_.size() == nPix * 3) {
-            const int64_t ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - srDeltaTime_).count();
-            const int fadeStart = std::min(1200, std::max(500, srDeltaCycleMs_ * 2));
-            if (ageMs <= fadeStart + 400) {
-                const int fade100 = ageMs > fadeStart
-                    ? 100 - (int)((ageMs - fadeStart) * 100 / 400) : 100;
-                if (fade100 > 0) {
-                    const int strength = g_usb_sr_strength.load();
-                    const int denoise = g_ai_denoise.load();
-                    const bool clarityOn = (g_ai_clarity.load() > 0 || g_ai_color.load() > 0);
-                    gainD = strength > 0 ? strength * 220 / 100 * fade100 / 100 : 0;
-                    gainN = denoise > 0 ? denoise * 130 / 100 * fade100 / 100 : 0;
-                    gainC = clarityOn ? fade100 : 0;
-                    dl = gainD > 0 ? srDeltaBuf_.data() : nullptr;
-                    nl = (gainN > 0 && srNoiseBuf_.size() == nPix * 3) ? srNoiseBuf_.data() : nullptr;
-                    cl = (gainC > 0 && srClarityBuf_.size() == nPix * 3) ? srClarityBuf_.data() : nullptr;
-                    if (dl == nullptr && nl == nullptr && cl == nullptr) {
-                        gainD = 0; gainN = 0; gainC = 0;
-                    }
-                }
-            }
-        }
-        if (gainD <= 0 && gainN <= 0 && gainC <= 0) layerLk.unlock();
-    }
-
-    // ── 锐化系数量化（4.12 定标）：AI 档 0.75 细锐 + 0.50 Clarity，
-    //    非AI 档 0.45 基线；用户锐度滑条 0~1.6 叠加（多尺度 unsharp 同源合成）──
+    // ── 锐化系数量化（4.12 定标）：0.45 基线 + 用户锐度滑条 0~1.6 叠加 ──
     const int userSharp = sharp > 0 ? sharp * 1600 / 100 : 0;
-    const int a3 = (aiOn ? 3072 : 1843) + userSharp;
-    const int a5 = aiOn ? 2048 : 0;
+    const int a3 = 1843 + userSharp;
     const bool need3 = a3 > 0;
-    const bool need5 = a5 > 0;
-    if (!need3 && !need5 && !anyBcs && gainD <= 0 && gainN <= 0 && gainC <= 0) {
-        if (layerLk.owns_lock()) layerLk.unlock();
+    if (!need3 && !anyBcs) {
         return;
     }
 
     // ── ① HAL 盒滤波（cv::blur：KleidiCV/carotene NEON + parallel_for_ 线程池）──
     cv::Mat m(H, W, CV_8UC4, rgba);
-    static cv::Mat blur3m, blur5m;
+    static cv::Mat blur3m;
     if (need3) cv::blur(m, blur3m, cv::Size(3, 3), cv::Point(-1, -1), cv::BORDER_REPLICATE);
-    if (need5) cv::blur(m, blur5m, cv::Size(5, 5), cv::Point(-1, -1), cv::BORDER_REPLICATE);
 
-    // ── ② 单趟并行合成：一次遍历同时做 修复层 + 细锐 + Clarity + B/C/S ──
+    // ── ② 单趟并行合成：一次遍历同时做 细锐 + B/C/S ──
     const int cf = 256 * (100 + contrast) / 100;
     const int sf = 256 * (100 + saturation) / 100;
     cv::parallel_for_(cv::Range(0, H), [&](const cv::Range &r) {
         for (int y = r.start; y < r.end; ++y) {
             uint8_t *d = rgba + (size_t)y * W * 4;
             const uint8_t *b3 = need3 ? blur3m.ptr(y) : nullptr;
-            const uint8_t *b5 = need5 ? blur5m.ptr(y) : nullptr;
-            const int8_t *pdl = dl != nullptr ? dl + (size_t)y * W * 3 : nullptr;
-            const int8_t *pnl = nl != nullptr ? nl + (size_t)y * W * 3 : nullptr;
-            const int8_t *pcl = cl != nullptr ? cl + (size_t)y * W * 3 : nullptr;
             for (int x = 0; x < W; ++x, d += 4) {
-                const int x4 = x * 4, x3 = x * 3;
+                const int x4 = x * 4;
                 int rgb[3];
                 for (int c = 0; c < 3; ++c) {
                     int v = d[c];
-                    // 多尺度 unsharp：细锐 3x3 + Clarity 5x5（同一基源，时域更稳）
+                    // 多尺度 unsharp：细锐 3x3（同一基源，时域更稳）
                     if (b3 != nullptr) v += ((v - (int)b3[x4 + c]) * a3) >> 12;
-                    if (b5 != nullptr) v += ((v - (int)b5[x4 + c]) * a5) >> 12;
-                    // AI 修复层：细节/降噪（±64 软限幅）+ 去浊色彩（增益直加）
-                    if (pdl != nullptr) {
-                        int t = (int)pdl[x3 + c] * gainD / 100;
-                        if (t > 64) t = 64 + (t - 64) / 2;
-                        else if (t < -64) t = -64 + (t + 64) / 2;
-                        v += t;
-                    }
-                    if (pnl != nullptr) {
-                        int t = (int)pnl[x3 + c] * gainN / 100;
-                        if (t > 64) t = 64 + (t - 64) / 2;
-                        else if (t < -64) t = -64 + (t + 64) / 2;
-                        v += t;
-                    }
-                    if (pcl != nullptr) v += (int)pcl[x3 + c] * gainC / 100;
                     rgb[c] = v;
                 }
                 // 对比度（1/256 定标）→ 饱和度（灰度基准）→ 亮度
@@ -1614,7 +1058,7 @@ void YuvPipeline::ApplyFrameEnhance(uint8_t *rgba, int W, int H) {
 }
 
 // ★ USB/UVC 外部 RGBA 帧处理主体（入口路径 B，由 libuvc 回调经 NAPI 进入）：
-//   限频 → 数字变焦裁剪 → AI 修复层投喂（忙时跳过）→ 基底渲染入 rgbaBuf_ →
+//   限频 → 数字变焦裁剪 → 基底渲染入 rgbaBuf_ →
 //   ApplyFrameEnhance → ProcessCommonTail 汇合
 void YuvPipeline::ProcessExternalRgba(const uint8_t *rgba, int w, int h) {
     if (!rgba || w <= 0 || h <= 0) return;
@@ -1642,39 +1086,6 @@ void YuvPipeline::ProcessExternalRgba(const uint8_t *rgba, int w, int h) {
     }
 
     const uint8_t *src = rgba + ((size_t)sy * w + sx) * 4;
-    const int mode = g_usb_mode.load();
-
-    // ★ AI 画质增强（mode 2，v3 修复层解耦架构）：忙时只跳过投喂（修复层照常合成，
-    //   推理节奏与渲染节奏彻底解耦——相机帧永远全帧率上屏，无丢帧跳帧）；
-    //   四个 AI 模块（超分/降噪/去浊/色彩）任一开启即激活
-    const bool aiOn = mode == 2 && ocr_bridge::srIsReady() &&
-        (g_usb_sr_strength.load() > 0 || g_ai_denoise.load() > 0 ||
-         g_ai_clarity.load() > 0 || g_ai_color.load() > 0);
-    if (aiOn) {
-        const int W = displayWidth_, H = displayHeight_;
-        if (W > 0 && H > 0 && !srBusy_.load()) {
-            int f = g_sr_factor.load();
-            if (f < 2) f = 2;
-            if (f > 8) f = 8;
-            // SR 网格 = 显示尺寸/f（f 与 SR 倍率对齐时输出与显示 1:1 零重采样）
-            int inW = (W / f) & ~1;
-            int inH = (H / f) & ~1;
-            if (inW < 32) inW = 32;
-            if (inH < 32) inH = 32;
-            {
-                std::lock_guard<std::mutex> lk(srMutex_);
-                srInPending_.resize((size_t)inW * inH * 4);
-                libyuv::ARGBScale(src, w * 4, sw, sh,
-                                  srInPending_.data(), inW * 4, inW, inH,
-                                  libyuv::kFilterBox);
-                srInW_ = inW; srInH_ = inH;
-                srPending_ = true;
-            }
-            srBusy_.store(true);
-            srCv_.notify_all();
-        }
-    }
-
     // 基底渲染（v3 核心：AI 模式不再由工作线程接管，相机线程每帧照常画基底，
     //   细节层在其上异步合成 → 全帧率流畅）
     if (zoom <= 1.001f && w == width_ && h == height_) {
@@ -1687,7 +1098,7 @@ void YuvPipeline::ProcessExternalRgba(const uint8_t *rgba, int w, int h) {
 
     // ★ OpenCV5 深度优化：全部逐像素增强合并单趟并行 pass
     //   （替代旧链路每帧 7~11 趟全帧标量循环 → 2 趟 HAL 滤波 + 1 趟并行合成），
-    //   在缩放入 rgbaBuf_ 之后、叠加绘制之前执行 → 水印/识别框/人脸框不被增强污染
+    //   在缩放入 rgbaBuf_ 之后、叠加绘制之前执行 → 水印/识别框不被增强污染
     ApplyFrameEnhance(rgbaBuf_.data(), width_, height_);
 
     ProcessCommonTail();
@@ -1861,107 +1272,6 @@ void YuvPipeline::DrawOverlayOnRgba() {
             }
         }
     }
-}
-
-// ───────── OCR 叠加：触发识别 + 画框 + 画文字 ─────────
-// ★ UTF-8 按字符数截断（多字节边界安全，越界补省略号）——OCR 标签限 30 字用
-static std::string truncateUtf8(const std::string &text, int maxChars) {
-    int chars = 0;
-    size_t bytes = 0;
-    const unsigned char *p = (const unsigned char *) text.c_str();
-    while (bytes < text.size() && chars < maxChars) {
-        size_t len = 1;
-        if ((*p & 0xF8) == 0xF0) len = 4;
-        else if ((*p & 0xF0) == 0xE0) len = 3;
-        else if ((*p & 0xE0) == 0xC0) len = 2;
-        if (bytes + len > text.size()) break;
-        bytes += len;
-        p += len;
-        chars++;
-    }
-    if (bytes >= text.size()) return text;
-    return text.substr(0, bytes) + "…";
-}
-
-// ★ 对齐 Android fillRectAlpha：带 alpha 混合的实心矩形（供 OCR 标签/进度条底色用）
-static void fillRectAlpha(uint8_t *rgba, int W, int H, int x0, int y0, int w, int h,
-                          uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    if (w <= 0 || h <= 0) return;
-    int x1 = std::min(x0 + w, W), y1 = std::min(y0 + h, H);
-    int sx = std::max(x0, 0), sy = std::max(y0, 0);
-    for (int y = sy; y < y1; ++y) {
-        uint8_t *row = rgba + (y * W + sx) * 4;
-        for (int x = sx; x < x1; ++x, row += 4) {
-            if (a >= 255) { row[0]=r; row[1]=g; row[2]=b; row[3]=255; }
-            else {
-                row[0] = (uint8_t)((row[0] * (255 - a) + r * a) / 255);
-                row[1] = (uint8_t)((row[1] * (255 - a) + g * a) / 255);
-                row[2] = (uint8_t)((row[2] * (255 - a) + b * a) / 255);
-                row[3] = 255;
-            }
-        }
-    }
-}
-
-// ★ 叠加绘制第二层：OCR 框线（RapidOCR 内部画）+ 框上文字标签
-//   （已识别=彩色底+识别文本，待识别=灰底"…"，5 色轮换对齐 Android）
-void YuvPipeline::DrawOcrOverlay() {
-    if (displayWidth_ <= 0 || displayHeight_ <= 0 || rgbaBuf_.empty()) return;
-    if (!ocr_bridge::isReady()) return;
-
-    uint8_t *buf = rgbaBuf_.data();
-    int W = displayWidth_, H = displayHeight_;
-    ocr_bridge::drawLastBoxes(buf, W, H);
-
-    constexpr int kMaxBoxes = 30;
-    float pts[kMaxBoxes * 8];
-    int n = ocr_bridge::getBoxes(pts, kMaxBoxes);
-    if (n <= 0) return;
-
-    // ★ 完全对齐 Android copyToSurface 的 OCR 绘制：
-    //   5 色轮换（与 RapidOCR drawLastBoxes 同一套颜色）、字号 28、最多 30 字
-    static const uint8_t kOcrColors[5][3] = {
-        {0, 255, 0}, {0, 200, 255}, {255, 120, 0}, {255, 0, 255}, {0, 255, 255}
-    };
-    const int kOcrFontSize = std::max(12, W / 48);   // ★ 28@1440p 等比：高分辨率下文字同步放大（缩小版）
-    const int kOcrPad = std::max(4, kOcrFontSize / 3);
-    const int kMaxChars = 30;
-
-    for (int i = 0; i < n; ++i) {
-        std::string text = ocr_bridge::getBoxText(i);
-        const bool hasText = !text.empty();
-        const float *p = pts + i * 8;
-        int minX = (int) p[0], minY = (int) p[1];
-        for (int k = 1; k < 4; ++k) {
-            minX = std::min(minX, (int) p[k * 2]);
-            minY = std::min(minY, (int) p[k * 2 + 1]);
-        }
-        if (minX < 0) minX = 0;
-
-        std::string label = hasText ? truncateUtf8(text, kMaxChars) : "…";
-        int textW = measureTextCN(label, kOcrFontSize);
-        int textH = kOcrFontSize;
-        if (textW <= 0) textW = (int)label.size() * kOcrFontSize * 2;
-
-        // Android：labelTop = minY - textH - 8，越界则放到框顶部内侧
-        int labelTop = minY - textH - kOcrPad;
-        if (labelTop < 0) labelTop = minY + 2;
-
-        if (hasText) {
-            // 已识别：彩色底 + 自动黑/白字
-            const uint8_t *c = kOcrColors[i % 5];
-            fillRectAlpha(buf, W, H, minX, labelTop, textW + kOcrPad * 2, textH + kOcrPad, c[0], c[1], c[2], 255);
-            uint8_t tr = 255, tg = 255, tb = 255;
-            if (c[0] + c[1] + c[2] > 380) { tr = 0; tg = 0; tb = 0; }
-            drawTextCN(buf, W, H, label, minX + kOcrPad / 2, labelTop + textH, kOcrFontSize, tr, tg, tb);
-        } else {
-            // 待识别：灰底 "…"，深灰字
-            fillRectAlpha(buf, W, H, minX, labelTop, textW + kOcrPad * 2, textH + kOcrPad, 180, 180, 180, 255);
-            drawTextCN(buf, W, H, label, minX + kOcrPad / 2, labelTop + textH, kOcrFontSize, 60, 60, 60);
-        }
-    }
-    // ★ 识别进度（识别中 N/M）不再画在画面上，改为通过 getOcrProgress
-    //   供 ArkTS 侧 HUD 的"识别中"徽标显示
 }
 
 // ★ 核心：完全恢复与 Android 端一致的纯正抗锯齿渲染逻辑
@@ -2338,410 +1648,4 @@ void YuvPipeline::ClearSurface() {
         for (size_t i = 3; i < sz; i += 4) blackBuf_[i] = 255;
     }
     PushPixelsToSurface(blackBuf_.data(), displayWidth_, displayHeight_);
-}
-
-// ═══════════ 人脸识别：SCRFD 检测 + 106 关键点连线框 ═══════════
-
-// face_detect_rgba 每脸输出 float 数：
-//   [0..3]box + [4]score + [5]gender + [6]age + [7]beauty + [8..219]106点xy
-//   + [220..226]颜值分项（对称/眼形/眉形/鼻形/嘴形/三庭/眼型）
-//   + [227]trackId（libocr 跨帧跟踪 id，同一张脸持续存在时不变）
-static constexpr int kFaceFloats = 228;
-static constexpr int kMaxFaceDraw = 4;      // 最多绘制/上报的人脸数
-static constexpr int kFaceStaleMs = 600;    // 结果过期阈值（超时不画不报，自动消失；
-                                            // 过长会滞留旧坐标，与移动中的人脸错位）
-
-// 像素 alpha 混合写入（越界由调用方裁剪）
-static inline void blendPxRgba(uint8_t *p, uint8_t r, uint8_t g, uint8_t b, int a) {
-    if (a <= 0) return;
-    if (a > 255) a = 255;
-    const int ia = 255 - a;
-    p[0] = (uint8_t)((r * a + p[0] * ia + 127) / 255);
-    p[1] = (uint8_t)((g * a + p[1] * ia + 127) / 255);
-    p[2] = (uint8_t)((b * a + p[2] * ia + 127) / 255);
-}
-
-// Bresenham 直线（th×th 方块笔刷 + alpha 混合）—— 连线框辉光底衬
-static void drawLineRgba(uint8_t *rgba, int W, int H,
-                         float x0f, float y0f, float x1f, float y1f,
-                         int th, uint8_t r, uint8_t g, uint8_t b, int a) {
-    int x0 = (int)(x0f + 0.5f), y0 = (int)(y0f + 0.5f);
-    int x1 = (int)(x1f + 0.5f), y1 = (int)(y1f + 0.5f);
-    const int dx = std::abs(x1 - x0), dy = -std::abs(y1 - y0);
-    const int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
-    const int half = th / 2;
-    while (true) {
-        for (int oy = -half; oy <= half; ++oy) {
-            const int py = y0 + oy;
-            if (py < 0 || py >= H) continue;
-            for (int ox = -half; ox <= half; ++ox) {
-                const int px = x0 + ox;
-                if (px < 0 || px >= W) continue;
-                blendPxRgba(rgba + ((size_t)py * W + px) * 4, r, g, b, a);
-            }
-        }
-        if (x0 == x1 && y0 == y1) break;
-        const int e2 = err * 2;
-        if (e2 >= dy) { err += dy; x0 += sx; }
-        if (e2 <= dx) { err += dx; y0 += sy; }
-    }
-}
-
-// ★ Xiaolin Wu 抗锯齿直线（alpha 混合）—— 106 点连线框的精细笔画，
-//   消除 Bresenham 方块笔画的锯齿感
-static void drawLineAA(uint8_t *rgba, int W, int H,
-                       float x0, float y0, float x1, float y1,
-                       uint8_t r, uint8_t g, uint8_t b, int a) {
-    auto plot = [&](int x, int y, int alpha) {
-        if (x < 0 || x >= W || y < 0 || y >= H) return;
-        blendPxRgba(rgba + ((size_t)y * W + x) * 4, r, g, b, alpha);
-    };
-    if (std::fabs(x1 - x0) < 0.01f && std::fabs(y1 - y0) < 0.01f) {
-        plot((int)(x0 + 0.5f), (int)(y0 + 0.5f), a);
-        return;
-    }
-    auto fpart = [](float v) { return v - std::floor(v); };
-    auto rfpart = [&fpart](float v) { return 1.0f - fpart(v); };
-    const bool steep = std::fabs(y1 - y0) > std::fabs(x1 - x0);
-    if (steep) {
-        std::swap(x0, y0);
-        std::swap(x1, y1);
-    }
-    if (x0 > x1) {
-        std::swap(x0, x1);
-        std::swap(y0, y1);
-    }
-    const float dx = x1 - x0, dy = y1 - y0;
-    const float grad = std::fabs(dx) < 1e-6f ? 1.0f : dy / dx;
-    // 端点
-    float xend = std::floor(x0), yend = y0 + grad * (xend - x0);
-    float xgap = rfpart(x0 + 0.5f);
-    const int xpxl1 = (int)xend;
-    const float intery0 = yend + grad;
-    if (steep) {
-        plot((int)std::floor(yend), xpxl1, (int)(rfpart(yend) * xgap * a));
-        plot((int)std::floor(yend) + 1, xpxl1, (int)(fpart(yend) * xgap * a));
-    } else {
-        plot(xpxl1, (int)std::floor(yend), (int)(rfpart(yend) * xgap * a));
-        plot(xpxl1, (int)std::floor(yend) + 1, (int)(fpart(yend) * xgap * a));
-    }
-    xend = std::floor(x1);
-    yend = y1 + grad * (xend - x1);
-    xgap = fpart(x1 + 0.5f);
-    const int xpxl2 = (int)xend;
-    if (steep) {
-        plot((int)std::floor(yend), xpxl2, (int)(rfpart(yend) * xgap * a));
-        plot((int)std::floor(yend) + 1, xpxl2, (int)(fpart(yend) * xgap * a));
-    } else {
-        plot(xpxl2, (int)std::floor(yend), (int)(rfpart(yend) * xgap * a));
-        plot(xpxl2, (int)std::floor(yend) + 1, (int)(fpart(yend) * xgap * a));
-    }
-    // 主体
-    float intery = intery0;
-    if (steep) {
-        for (int x = xpxl1 + 1; x < xpxl2; ++x) {
-            plot((int)std::floor(intery), x, (int)(rfpart(intery) * a));
-            plot((int)std::floor(intery) + 1, x, (int)(fpart(intery) * a));
-            intery += grad;
-        }
-    } else {
-        for (int x = xpxl1 + 1; x < xpxl2; ++x) {
-            plot(x, (int)std::floor(intery), (int)(rfpart(intery) * a));
-            plot(x, (int)std::floor(intery) + 1, (int)(fpart(intery) * a));
-            intery += grad;
-        }
-    }
-}
-
-// 106 点连线表（离线实证，索引 → pts[i*2] / pts[i*2+1]）
-static const int kFaceOval[] = {           // 脸轮廓闭环
-    1, 9, 10, 11, 12, 13, 14, 15, 16, 2, 3, 4, 5, 6, 7, 8,
-    0, 24, 23, 22, 21, 20, 19, 18, 32, 31, 30, 29, 28, 27, 26, 25, 17
-};
-static const int kFaceEyeR[] = {35, 41, 40, 42, 39, 37, 33, 36};   // 右眼环
-static const int kFaceEyeL[] = {93, 96, 94, 95, 89, 90, 87, 91};   // 左眼环
-static const int kFaceBrowRLo[] = {43, 44, 45, 47, 46};            // 右眉下沿
-static const int kFaceBrowRUp[] = {48, 49, 51, 50};                // 右眉上沿
-static const int kFaceBrowLLo[] = {101, 100, 99, 98, 97};          // 左眉下沿
-static const int kFaceBrowLUp[] = {105, 104, 103, 102};            // 左眉上沿
-static const int kFaceNoseRing[] = {75, 76, 77, 78, 79, 80, 85, 84, 83, 82, 81};  // 鼻翼环
-static const int kFaceNoseBridge[] = {72, 73, 74, 86};             // 鼻梁
-static const int kFaceMouthOut[] = {52, 65, 64, 63, 71, 67, 68, 61, 58, 59, 53, 56, 55};  // 嘴外圈
-static const int kFaceMouthIn[] = {66, 62, 70, 69, 57, 60, 54};    // 嘴内圈
-
-// 折线绘制：closed=true 首尾相连；辉光底衬（方块笔刷低透明度）+ 抗锯齿精细线双层笔画
-static void drawFacePoly(uint8_t *rgba, int W, int H, const FaceDrawInfo &f,
-                         const int *idx, int n, bool closed, int th,
-                         uint8_t r, uint8_t g, uint8_t b, int a) {
-    const int segs = closed ? n : n - 1;
-    for (int i = 0; i < segs; ++i) {
-        const int ai = idx[i];
-        const int ci = closed ? idx[(i + 1) % n] : idx[i + 1];
-        const float ax = f.pts[ai * 2], ay = f.pts[ai * 2 + 1];
-        const float cx = f.pts[ci * 2], cy = f.pts[ci * 2 + 1];
-        // 端点含 NaN（runLandmarks 越界标记的无效点）时跳过该段：
-        // 眉被遮挡时避免画出"拉向窗角"的直线
-        if (std::isnan(ax) || std::isnan(ay) || std::isnan(cx) || std::isnan(cy)) {
-            continue;
-        }
-        if (th > 1) {
-            drawLineRgba(rgba, W, H, ax, ay, cx, cy, th, r, g, b, 48);
-        }
-        drawLineAA(rgba, W, H, ax, ay, cx, cy, r, g, b, a);
-    }
-}
-
-// ★ 人脸工作线程：等待新帧 → SCRFD 检测 + 106 点 + 性别年龄推理 → 结果快照
-//   相机线程忙时跳过（faceBusy_），永远处理最新画面；结果带时间戳供过期剔除
-void YuvPipeline::FaceWorkerLoop() {
-    OH_LOG_INFO(LOG_APP, "[face] worker loop started");
-    faceOutBuf_.resize((size_t)kMaxFaceDraw * kFaceFloats);
-    while (faceRunning_.load()) {
-        std::unique_lock<std::mutex> lk(faceMutex_);
-        faceCv_.wait(lk, [this] { return facePending_ || !faceRunning_.load(); });
-        if (!faceRunning_.load()) break;
-        faceWork_.swap(faceInPending_);
-        facePending_ = false;
-        const int w = faceInW_, h = faceInH_;
-        lk.unlock();
-
-        if (w > 0 && h > 0 && (size_t)w * h * 4 <= faceWork_.size()) {
-            const int n = ocr_bridge::faceDetect(faceWork_.data(), w, h,
-                                                 faceOutBuf_.data(), kMaxFaceDraw);
-            std::vector<FaceDrawInfo> snap;
-            snap.reserve((size_t)(n > 0 ? n : 0));
-            const auto now = std::chrono::steady_clock::now();
-            for (int i = 0; i < n; ++i) {
-                const float *fl = faceOutBuf_.data() + (size_t)i * kFaceFloats;
-                FaceDrawInfo d = {};
-                d.trackId = (int)fl[227];   // 跨帧跟踪 id（libocr g_tracks 分配）
-                d.box[0] = fl[0]; d.box[1] = fl[1]; d.box[2] = fl[2]; d.box[3] = fl[3];
-                d.score = fl[4];
-                d.gender = (int)fl[5];
-                d.age = fl[6];
-                d.beauty = fl[7];
-                for (int k = 0; k < 212; ++k) d.pts[k] = fl[8 + k];
-                for (int k = 0; k < 7; ++k) d.comp[k] = fl[220 + k];
-                d.ts = now;
-                snap.push_back(d);
-            }
-            {
-                std::lock_guard<std::mutex> il(faceInfoMutex_);
-                faceResults_ = std::move(snap);
-                faceResW_ = w;
-                faceResH_ = h;
-            }
-        }
-        faceBusy_.store(false);
-    }
-    OH_LOG_INFO(LOG_APP, "[face] worker loop exited");
-}
-
-// ★ 人脸连线框绘制（DrawOcrOverlay 之后调用，画在已增强的最终画面上）：
-//   轮廓/眉/鼻梁绿、眼/鼻环/嘴青、瞳孔红十字、框上方"性别 年龄 颜值"标注
-void YuvPipeline::DrawFaceOverlay() {
-    if (!g_face_enabled.load()) return;
-    if (displayWidth_ <= 0 || displayHeight_ <= 0 || rgbaBuf_.empty()) return;
-
-    std::vector<FaceDrawInfo> snap;
-    int fw = 0, fh = 0;
-    {
-        std::lock_guard<std::mutex> lock(faceInfoMutex_);
-        const auto now = std::chrono::steady_clock::now();
-        std::vector<FaceDrawInfo> keep;
-        keep.reserve(faceResults_.size());
-        for (const auto &f : faceResults_) {
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(
-                    now - f.ts).count() <= kFaceStaleMs) {
-                keep.push_back(f);
-            }
-        }
-        faceResults_ = std::move(keep);
-        snap = faceResults_;
-        fw = faceResW_;
-        fh = faceResH_;
-    }
-    if (snap.empty() || fw <= 0 || fh <= 0) return;
-
-    uint8_t *buf = rgbaBuf_.data();
-    const int W = displayWidth_, H = displayHeight_;
-    const float sx = (float)W / (float)fw, sy = (float)H / (float)fh;
-    const int th = std::max(2, W / 720);    // 辉光底衬粗细
-    const int fs = std::max(14, W / 45);
-    // ★ 每人脸独立配色（按人脸序号取 6 色循环，与 ETS 端 FACE_PALETTE 完全一致）：
-    //   连线框/外框/标注/详情箭头同色，多脸时一眼区分谁是谁；
-    //   特征色 = 主色各通道 +55 提亮（保留色相）
-    static const uint8_t kFacePalette[][3] = {
-        {0, 235, 178}, {255, 159, 64}, {80, 170, 255},
-        {255, 100, 170}, {188, 140, 255}, {255, 215, 80}
-    };
-
-    for (size_t fi = 0; fi < snap.size(); ++fi) {
-        // ★ 按跨帧跟踪 id 取色（(tid-1)%6），不再用数组下标：检测按置信度排序，
-        //   下标随脸间分值波动跳变 → 同一张脸颜色/标注跨帧闪烁；
-        //   trackId 是 libocr 按框 IoU 关联出的稳定身份（离场 3s 回收）。
-        //   兜底：trackId 无效（<=0，理论不出现）时退回数组下标
-        const int cIdx = (snap[fi].trackId > 0 ? snap[fi].trackId - 1 : (int)fi) % 6;
-        const uint8_t R1 = kFacePalette[cIdx][0];
-        const uint8_t G1 = kFacePalette[cIdx][1];
-        const uint8_t B1 = kFacePalette[cIdx][2];
-        const uint8_t R2 = (uint8_t)std::min(255, (int)R1 + 55);
-        const uint8_t G2 = (uint8_t)std::min(255, (int)G1 + 55);
-        const uint8_t B2 = (uint8_t)std::min(255, (int)B1 + 55);
-        // 坐标缩放到当前显示尺寸
-        FaceDrawInfo f = snap[fi];
-        f.box[0] *= sx; f.box[1] *= sy; f.box[2] *= sx; f.box[3] *= sy;
-        for (int k = 0; k < 212; ++k) f.pts[k] *= (k & 1) ? sy : sx;
-
-        drawFacePoly(buf, W, H, f, kFaceOval, (int)(sizeof(kFaceOval) / sizeof(int)),
-                     true, th, R1, G1, B1, 235);
-        drawFacePoly(buf, W, H, f, kFaceEyeR, 8, true, th, R2, G2, B2, 225);
-        drawFacePoly(buf, W, H, f, kFaceEyeL, 8, true, th, R2, G2, B2, 225);
-        drawFacePoly(buf, W, H, f, kFaceBrowRLo, 5, false, th, R1, G1, B1, 225);
-        drawFacePoly(buf, W, H, f, kFaceBrowRUp, 4, false, th, R1, G1, B1, 200);
-        drawFacePoly(buf, W, H, f, kFaceBrowLLo, 5, false, th, R1, G1, B1, 225);
-        drawFacePoly(buf, W, H, f, kFaceBrowLUp, 4, false, th, R1, G1, B1, 200);
-        drawFacePoly(buf, W, H, f, kFaceNoseRing, 11, true, th, R2, G2, B2, 215);
-        drawFacePoly(buf, W, H, f, kFaceNoseBridge, 4, false, th, R1, G1, B1, 225);
-        drawFacePoly(buf, W, H, f, kFaceMouthOut, 13, true, th, R2, G2, B2, 225);
-        drawFacePoly(buf, W, H, f, kFaceMouthIn, 6, true, th, R2, G2, B2, 195);
-
-        // ★ 每人脸彩色外框（连线框同色）：详情箭头指向框顶中心，颜色一一对应
-        {
-            const int bth = std::max(2, th / 2);
-            const int bx0 = (int)f.box[0] - bth;
-            const int by0 = (int)f.box[1] - bth;
-            const int bw = (int)(f.box[2] - f.box[0]) + bth * 2;
-            const int bh = (int)(f.box[3] - f.box[1]) + bth * 2;
-            fillRectAlpha(buf, W, H, bx0, by0, bw, bth, R1, G1, B1, 130);
-            fillRectAlpha(buf, W, H, bx0, by0 + bh - bth, bw, bth, R1, G1, B1, 130);
-            fillRectAlpha(buf, W, H, bx0, by0, bth, bh, R1, G1, B1, 130);
-            fillRectAlpha(buf, W, H, bx0 + bw - bth, by0, bth, bh, R1, G1, B1, 130);
-        }
-
-        // 框上方信息标注（两行）：第一行"女 27岁 颜值93"，
-        // 第二行"失分:眉38 眼型41 三庭45"（7 分项中得分最低的 3 项）
-        std::string info;
-        if (f.gender == 0) {
-            info += "女";
-        } else if (f.gender == 1) {
-            info += "男";
-        }
-        if (f.age >= 0) {
-            if (!info.empty()) info += " ";
-            info += std::to_string((int)(f.age + 0.5f)) + "岁";
-        }
-        if (f.beauty >= 0) {
-            if (!info.empty()) info += " ";
-            info += "颜值" + std::to_string((int)(f.beauty + 0.5f));
-        }
-        std::string detail;
-        if (f.beauty >= 0) {
-            static const char *kCompNames[7] =
-                {"对称", "眼形", "眉形", "鼻形", "嘴形", "三庭", "眼型"};
-            int order[7] = {0, 1, 2, 3, 4, 5, 6};
-            std::sort(order, order + 7, [&f](int a, int b) {
-                return f.comp[a] < f.comp[b];
-            });
-            int shown = 0;
-            for (int ci = 0; ci < 7 && shown < 3; ++ci) {
-                if (f.comp[order[ci]] < 0.0f) continue;
-                detail += (shown == 0) ? "失分:" : " ";
-                detail += std::string(kCompNames[order[ci]]) +
-                          std::to_string((int)(f.comp[order[ci]] + 0.5f));
-                ++shown;
-            }
-            if (shown == 0) detail.clear();
-        }
-        if (!info.empty()) {
-            const int fs2 = std::max(11, fs - 3);
-            int tw = measureTextCN(info, fs);
-            if (tw <= 0) tw = (int)info.size() * fs;
-            int tw2 = detail.empty() ? 0 : measureTextCN(detail, fs2);
-            if (tw2 <= 0 && !detail.empty()) tw2 = (int)detail.size() * fs2;
-            const int twAll = std::max(tw, tw2);
-            int x0 = (int)f.box[0];
-            int labelTop = (int)f.box[1] - (detail.empty() ? fs : fs + fs2 + 4) - 8;
-            if (labelTop < 0) labelTop = 0;
-            if (x0 < 0) x0 = 0;
-            if (x0 + twAll + 10 > W) x0 = W - twAll - 10;
-            if (detail.empty()) {
-                fillRectAlpha(buf, W, H, x0, labelTop, twAll + 10, fs + 6, 0, 0, 0, 140);
-                drawTextCN(buf, W, H, info, x0 + 5, labelTop + fs, fs, R1, G1, B1);
-            } else {
-                fillRectAlpha(buf, W, H, x0, labelTop, twAll + 10, fs + fs2 + 10,
-                              0, 0, 0, 140);
-                drawTextCN(buf, W, H, info, x0 + 5, labelTop + fs, fs, R1, G1, B1);
-                drawTextCN(buf, W, H, detail, x0 + 5, labelTop + fs + fs2 + 4, fs2,
-                           R2, G2, B2);
-            }
-        }
-    }
-}
-
-// ★ HUD 人脸信息 JSON：{count, faces:[{i,tid,gender,age,beauty,comps,x,y,w,h}]}
-//   tid=跨帧跟踪 id（同脸不变）；过期结果自动剔除；坐标缩放到当前显示尺寸
-std::string YuvPipeline::GetFaceInfoJson() {
-    std::vector<FaceDrawInfo> snap;
-    int fw = 0, fh = 0;
-    { 
-        std::lock_guard<std::mutex> lock(faceInfoMutex_);
-        const auto now = std::chrono::steady_clock::now();
-        std::vector<FaceDrawInfo> keep;
-        keep.reserve(faceResults_.size());
-        for (const auto &f : faceResults_) {
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(
-                    now - f.ts).count() <= kFaceStaleMs) {
-                keep.push_back(f);
-            }
-        }
-        faceResults_ = std::move(keep);
-        snap = faceResults_;
-        fw = faceResW_;
-        fh = faceResH_;
-    }
-    std::string json = "{\"count\":" + std::to_string(snap.size()) +
-                       // ★ dw/dh：display 像素尺寸，ETS 端把 box 归一化后映射到屏幕坐标画箭头
-                       ",\"dw\":" + std::to_string(displayWidth_) +
-                       ",\"dh\":" + std::to_string(displayHeight_);
-    if (!snap.empty() && fw > 0 && fh > 0) {
-        const float sx = (float)displayWidth_ / (float)fw;
-        const float sy = (float)displayHeight_ / (float)fh;
-        json += ",\"faces\":[";
-        bool first = true;
-        for (size_t fi = 0; fi < snap.size(); ++fi) {
-            const FaceDrawInfo &f = snap[fi];
-            const float x = f.box[0] * sx;
-            const float y = f.box[1] * sy;
-            const float w = (f.box[2] - f.box[0]) * sx;
-            const float h = (f.box[3] - f.box[1]) * sy;
-            if (!first) json += ",";
-            first = false;
-            // ★ i：数组序号（兼容保留）；tid：跨帧跟踪 id（libocr 稳定身份，
-            //   同脸不变）——ETS 配色/详情面板/箭头跟随一律按 tid 认脸，
-            //   不再用会随置信度排序跳变的数组下标
-            json += "{\"i\":" + std::to_string(fi) +
-                    ",\"tid\":" + std::to_string(f.trackId) +
-                    ",\"gender\":" + std::to_string(f.gender) +
-                    ",\"age\":" + std::to_string(f.age >= 0 ? (int)(f.age + 0.5f) : -1) +
-                    ",\"beauty\":" + std::to_string(f.beauty >= 0 ? (int)(f.beauty + 0.5f) : -1) +
-                    ",\"comps\":[" +
-                    std::to_string((int)(f.comp[0] + 0.5f)) + "," +
-                    std::to_string((int)(f.comp[1] + 0.5f)) + "," +
-                    std::to_string((int)(f.comp[2] + 0.5f)) + "," +
-                    std::to_string((int)(f.comp[3] + 0.5f)) + "," +
-                    std::to_string((int)(f.comp[4] + 0.5f)) + "," +
-                    std::to_string((int)(f.comp[5] + 0.5f)) + "," +
-                    std::to_string((int)(f.comp[6] + 0.5f)) + "]" +
-                    ",\"x\":" + std::to_string((int)x) +
-                    ",\"y\":" + std::to_string((int)y) +
-                    ",\"w\":" + std::to_string((int)w) +
-                    ",\"h\":" + std::to_string((int)h) + "}";
-        }
-        json += "]";
-    } else {
-        json += ",\"faces\":[]";
-    }
-    return json + "}";
 }
